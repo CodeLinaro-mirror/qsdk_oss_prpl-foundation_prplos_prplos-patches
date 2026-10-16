@@ -1,0 +1,403 @@
+From 2c9bda3cd543329fd1521ebc7f5fbf1972640886 Mon Sep 17 00:00:00 2001
+From: Srajana <srajana@qti.qualcomm.com>
+Date: Fri, 30 Oct 2026 20:27:38 +0530
+Subject: [PATCH] pwhm: WiFi8 NPCA AP and STA configuration
+
+Add persistent AP radio NPCAEnable, NPCAPrimaryChannel, and NPCAPunctureBitmap parameters, validate radio capability and bandwidth, and emit the settings to hostapd. Add volatile STA Endpoint.NPCAEnable runtime control to send NPCA mode updates through wpa_supplicant.
+
+Signed-off-by: Srajana <srajana@qti.qualcomm.com>
+---
+ include/wld/wld.h                 |   3 +
+ include/wld/wld_endpoint.h        |  14 +++
+ include/wld/wld_radio.h           |   1 +
+ odl/wld_endpoint.odl              |  12 +++
+ odl/wld_radio.odl                 |  32 ++++++++
+ src/nl80211/wld_hostapd_cfgFile.c |   7 ++++
+ src/wld_endpoint.c                |  49 ++++++++++
+ src/wld_radio.c                   | 169 ++++++++++++++++++++++++++++++++++++
+ 8 files changed, 287 insertions(+)
+
+diff --git a/include/wld/wld.h b/include/wld/wld.h
+index 1f4b9a6..e393beb 100644
+--- a/include/wld/wld.h
++++ b/include/wld/wld.h
+@@ -1760,6 +1760,9 @@ struct WLD_RADIO {
+     uint32_t nrDisabledSubChannels;                         /* Nr of disabled sub channels */
+     uint8_t mLReconfigurationCount;                         /** Number of beacons with ML Reconfiguration IE before link removal */
+     bool discardAwgnEvent;                                  /* When true, add discard_6g_awgn_event=1 to hostapd config (6GHz only) */
++    bool npcaEnable;                                         /* When true, add NPCA configuration to hostapd radio config */
++    uint32_t npcaPrimaryChannel;                             /* NPCA O-Primary channel */
++    uint32_t npcaPunctureBitmap;                             /* Disabled 20 MHz sub-channels for NPCA */
+     bool useRuPunctureDfs;                                  /* When true, add use_ru_puncture_dfs=1 to hostapd config (11be only) */
+    swl_channel_t userPuncturedSubchannels[SWL_BW_CHANNELS_MAX]; /* User-punctured sub-channels (set by user, not by radar) */
+    uint32_t nrUserPuncturedSubChannels;                         /* Nr of user-punctured sub channels */
+diff --git a/include/wld/wld_radio.h b/include/wld/wld_radio.h
+index 9782b18..135753e 100644
+--- a/include/wld/wld_radio.h
++++ b/include/wld/wld_radio.h
+@@ -256,6 +256,7 @@ bool wld_rad_hasUsableApMld(T_Radio* pRad, uint32_t minNLinks);
+ swl_rc_ne wld_rad_resetApMldLinks(T_Radio* pRad);
+ bool wld_rad_is11beUsable(T_Radio* pRad);
+ bool wld_rad_is11bnUsable(T_Radio* pRad);
++bool wld_rad_isNPCAConfigSupported(T_Radio* pRad);
+ 
+ /**
+  * @Brief Returns true when a valid SSID.MLDUnits is required in order
+diff --git a/odl/wld_radio.odl b/odl/wld_radio.odl
+index 3fb1cc9..6750b45 100644
+--- a/odl/wld_radio.odl
++++ b/odl/wld_radio.odl
+@@ -4110,6 +4110,38 @@ define probelist_t{
+ 			default 0;
+ 		}
+ 
++		/**
++		 * Enable Non-Primary Channel Access (NPCA) for this radio.
++		 * The value is written to the radio-level hostapd configuration.
++		 */
++		%persistent bool NPCAEnable {
++			on action validate call wld_rad_validateNPCAEnable_pvf;
++			default false;
++		}
++
++		/**
++		 * Channel number for the NPCA O-Primary 20 MHz subchannel within
++		 * the BSS bandwidth. Hostapd validates it, converts it to frequency,
++		 * and includes it in the NL80211 frequency parameters sent to the driver.
++		 */
++		%persistent uint32 NPCAPrimaryChannel {
++			on action validate call check_maximum 255;
++			on action validate call wld_rad_validateNPCAPrimaryChannel_pvf;
++			default 0;
++		}
++
++		/**
++		 * NPCA disabled 20 MHz sub-channel bitmap for 80/160/320 MHz BSS
++		 * bandwidths. Each bit represents one 20 MHz sub-channel; bit zero
++		 * represents the lowest-frequency sub-channel. A set bit means that
++		 * the corresponding sub-channel is disabled/punctured.
++		 */
++		%persistent uint32 NPCAPunctureBitmap {
++			on action validate call check_maximum 65535;
++			on action validate call wld_rad_validateNPCAPunctureBitmap_pvf;
++			default 0;
++		}
++
+ 		/**
+ 		 * Allow ACS scan on DFS channels when DCS triggers a channel change.
+ 		 *
+diff --git a/src/nl80211/wld_hostapd_cfgFile.c b/src/nl80211/wld_hostapd_cfgFile.c
+index 2a8e07c..0e784d7 100644
+--- a/src/nl80211/wld_hostapd_cfgFile.c
++++ b/src/nl80211/wld_hostapd_cfgFile.c
+@@ -775,6 +775,13 @@ void wld_hostapd_cfgFile_setRadioConfig(T_Radio* pRad, swl_mapChar_t* radConfigM
+     }
+     if(SWL_BIT_IS_SET(pRad->supportedStandards, SWL_RADSTD_BN)) {
+         swl_mapCharFmt_addValInt32(radConfigMap, "ieee80211bn", enableRad11bn);
++        if(enableRad11bn) {
++            swl_mapCharFmt_addValInt32(radConfigMap, "npca_enable", pRad->npcaEnable);
++            if(pRad->npcaEnable) {
++                swl_mapCharFmt_addValInt32(radConfigMap, "npca_primary_channel", pRad->npcaPrimaryChannel);
++                swl_mapCharFmt_addValInt32(radConfigMap, "npca_punct_bitmap", pRad->npcaPunctureBitmap);
++            }
++        }
+     }
+     if(enableRad11be) {
+         /* ieee80211be: Whether IEEE 802.11be (EHT) is enabled
+diff --git a/src/wld_radio.c b/src/wld_radio.c
+index d5bf1ef..7b84408 100644
+--- a/src/wld_radio.c
++++ b/src/wld_radio.c
+@@ -6560,6 +6560,172 @@ static void s_setDiscardAwgnEvent_pwf(void* priv _UNUSED, amxd_object_t* object,
+     SAH_TRACEZ_OUT(ME);
+ }
+ 
++bool wld_rad_isNPCAConfigSupported(T_Radio* pRad) {
++    ASSERTS_NOT_NULL(pRad, false, ME, "NULL");
++
++    if(!pRad->npcaSupport ||
++       !SWL_BIT_IS_SET(pRad->supportedStandards, SWL_RADSTD_BN) ||
++       (!wld_rad_is_5ghz(pRad) && !wld_rad_is_6ghz(pRad))) {
++        return false;
++    }
++
++    swl_chanspec_t targetChspec = wld_chanmgt_getTgtChspec(pRad);
++    uint32_t bandwidth = swl_chanspec_bwToInt(targetChspec.bandwidth);
++    if(bandwidth == 0) {
++        bandwidth = swl_chanspec_radBwToInt(pRad->operatingChannelBandwidth);
++    }
++
++    return bandwidth > 40;
++}
++
++amxd_status_t _wld_rad_validateNPCAEnable_pvf(amxd_object_t* object,
++                                               amxd_param_t* param _UNUSED,
++                                               amxd_action_t reason _UNUSED,
++                                               const amxc_var_t* const args,
++                                               amxc_var_t* const retval _UNUSED,
++                                               void* priv _UNUSED) {
++    ASSERTS_FALSE(amxc_var_is_null(args), amxd_status_invalid_value, ME, "invalid");
++    ASSERTS_EQUALS(amxd_object_get_type(object), amxd_object_instance, amxd_status_ok, ME, "obj is not instance");
++
++    T_Radio* pRad = (T_Radio*) object->priv;
++    ASSERTI_NOT_NULL(pRad, amxd_status_ok, ME, "No radio mapped");
++
++    if(amxc_var_dyncast(bool, args) && !wld_rad_isNPCAConfigSupported(pRad)) {
++        SAH_TRACEZ_ERROR(ME, "%s: NPCAEnable is unsupported on this band/bandwidth", pRad->Name);
++        return amxd_status_invalid_value;
++    }
++
++    return amxd_status_ok;
++}
++
++amxd_status_t _wld_rad_validateNPCAPrimaryChannel_pvf(amxd_object_t* object,
++                                                       amxd_param_t* param _UNUSED,
++                                                       amxd_action_t reason _UNUSED,
++                                                       const amxc_var_t* const args,
++                                                       amxc_var_t* const retval _UNUSED,
++                                                       void* priv _UNUSED) {
++    ASSERTS_FALSE(amxc_var_is_null(args), amxd_status_invalid_value, ME, "invalid");
++    ASSERTS_EQUALS(amxd_object_get_type(object), amxd_object_instance, amxd_status_ok, ME, "obj is not instance");
++
++    T_Radio* pRad = (T_Radio*) object->priv;
++    ASSERTI_NOT_NULL(pRad, amxd_status_ok, ME, "No radio mapped");
++
++    if(amxc_var_dyncast(uint32_t, args) != 0 &&
++       !amxd_object_get_bool(object, "NPCAEnable", NULL)) {
++        SAH_TRACEZ_ERROR(ME, "%s: NPCAPrimaryChannel requires NPCAEnable", pRad->Name);
++        return amxd_status_invalid_value;
++    }
++
++    if(amxc_var_dyncast(uint32_t, args) != 0 && !wld_rad_isNPCAConfigSupported(pRad)) {
++        SAH_TRACEZ_ERROR(ME, "%s: NPCAPrimaryChannel is unsupported on this band/bandwidth", pRad->Name);
++        return amxd_status_invalid_value;
++    }
++
++    return amxd_status_ok;
++}
++
++amxd_status_t _wld_rad_validateNPCAPunctureBitmap_pvf(amxd_object_t* object,
++                                                       amxd_param_t* param _UNUSED,
++                                                       amxd_action_t reason _UNUSED,
++                                                       const amxc_var_t* const args,
++                                                       amxc_var_t* const retval _UNUSED,
++                                                       void* priv _UNUSED) {
++    ASSERTS_FALSE(amxc_var_is_null(args), amxd_status_invalid_value, ME, "invalid");
++    ASSERTS_EQUALS(amxd_object_get_type(object), amxd_object_instance, amxd_status_ok, ME, "obj is not instance");
++
++    T_Radio* pRad = (T_Radio*) object->priv;
++    ASSERTI_NOT_NULL(pRad, amxd_status_ok, ME, "No radio mapped");
++
++    if(amxc_var_dyncast(uint32_t, args) != 0 &&
++       !amxd_object_get_bool(object, "NPCAEnable", NULL)) {
++        SAH_TRACEZ_ERROR(ME, "%s: NPCAPunctureBitmap requires NPCAEnable", pRad->Name);
++        return amxd_status_invalid_value;
++    }
++
++    if(amxc_var_dyncast(uint32_t, args) != 0 && !wld_rad_isNPCAConfigSupported(pRad)) {
++        SAH_TRACEZ_ERROR(ME, "%s: NPCAPunctureBitmap is unsupported on this band/bandwidth", pRad->Name);
++        return amxd_status_invalid_value;
++    }
++
++    return amxd_status_ok;
++}
++
++static void s_applyNPCAConfig_pwf(T_Radio* pRad) {
++    ASSERTS_NOT_NULL(pRad, , ME, "NULL");
++
++    wld_rad_doSync(pRad);
++    if(!wld_rad_isActive(pRad)) {
++        return;
++    }
++
++    wld_hostapd_cfgFile_createExt(pRad);
++    if(wld_rad_hostapd_reconfigure(pRad) < SWL_RC_OK) {
++        SAH_TRACEZ_WARNING(ME,
++                           "%s: failed to reload hostapd after NPCA config change",
++                           pRad->Name);
++    }
++}
++
++static void s_setNPCAEnable_pwf(void* priv _UNUSED, amxd_object_t* object, amxd_param_t* param _UNUSED, const amxc_var_t* const newValue) {
++    SAH_TRACEZ_IN(ME);
++
++    T_Radio* pRad = wld_rad_fromObj(object);
++    ASSERTS_NOT_NULL(pRad, , ME, "NULL");
++
++    pRad->npcaEnable = amxc_var_dyncast(bool, newValue);
++    SAH_TRACEZ_INFO(ME, "%s: set NPCAEnable %d", pRad->Name, pRad->npcaEnable);
++    if(!pRad->npcaEnable) {
++        pRad->npcaPrimaryChannel = 0;
++        pRad->npcaPunctureBitmap = 0;
++
++        amxd_trans_t trans;
++        amxd_trans_init(&trans);
++        amxd_trans_select_object(&trans, object);
++        amxd_trans_set_value(uint32_t, &trans, "NPCAPrimaryChannel", 0);
++        amxd_trans_set_value(uint32_t, &trans, "NPCAPunctureBitmap", 0);
++        amxd_status_t status = amxd_trans_apply(&trans, get_wld_plugin_dm());
++        amxd_trans_clean(&trans);
++        if(status != amxd_status_ok) {
++            SAH_TRACEZ_WARNING(ME, "%s: failed to clear NPCA channel and puncture bitmap on disable", pRad->Name);
++        }
++    }
++    s_applyNPCAConfig_pwf(pRad);
++
++    SAH_TRACEZ_OUT(ME);
++}
++
++static void s_setNPCAPrimaryChannel_pwf(void* priv _UNUSED, amxd_object_t* object, amxd_param_t* param _UNUSED, const amxc_var_t* const newValue) {
++    SAH_TRACEZ_IN(ME);
++
++    T_Radio* pRad = wld_rad_fromObj(object);
++    ASSERTS_NOT_NULL(pRad, , ME, "NULL");
++
++    uint32_t primaryChannel = amxc_var_dyncast(uint32_t, newValue);
++    if(pRad->npcaPrimaryChannel != primaryChannel) {
++        pRad->npcaPrimaryChannel = primaryChannel;
++        SAH_TRACEZ_INFO(ME, "%s: set NPCAPrimaryChannel %u", pRad->Name, pRad->npcaPrimaryChannel);
++        s_applyNPCAConfig_pwf(pRad);
++    }
++
++    SAH_TRACEZ_OUT(ME);
++}
++
++static void s_setNPCAPunctureBitmap_pwf(void* priv _UNUSED, amxd_object_t* object, amxd_param_t* param _UNUSED, const amxc_var_t* const newValue) {
++    SAH_TRACEZ_IN(ME);
++
++    T_Radio* pRad = wld_rad_fromObj(object);
++    ASSERTS_NOT_NULL(pRad, , ME, "NULL");
++
++    uint32_t punctureBitmap = amxc_var_dyncast(uint32_t, newValue);
++    if(pRad->npcaPunctureBitmap != punctureBitmap) {
++        pRad->npcaPunctureBitmap = punctureBitmap;
++        SAH_TRACEZ_INFO(ME, "%s: set NPCAPunctureBitmap 0x%x", pRad->Name, pRad->npcaPunctureBitmap);
++        s_applyNPCAConfig_pwf(pRad);
++    }
++
++    SAH_TRACEZ_OUT(ME);
++}
++
+ /**
+  * @brief Handler for AllowScanDfsChan parameter change on the Radio object.
+  *
+@@ -6806,5 +6972,8 @@ SWLA_DM_HDLRS(sRadioDmHdlrs,
+                   SWLA_DM_PARAM_HDLR("BasicDataTransmitRates", s_setBasicDataTransmitRates_pwf),
+                   SWLA_DM_PARAM_HDLR("PowerType", s_setPowerType_pwf),
+                   SWLA_DM_PARAM_HDLR("DiscardAwgnEvent", s_setDiscardAwgnEvent_pwf),
++                  SWLA_DM_PARAM_HDLR("NPCAEnable", s_setNPCAEnable_pwf),
++                  SWLA_DM_PARAM_HDLR("NPCAPrimaryChannel", s_setNPCAPrimaryChannel_pwf),
++                  SWLA_DM_PARAM_HDLR("NPCAPunctureBitmap", s_setNPCAPunctureBitmap_pwf),
+                   SWLA_DM_PARAM_HDLR("AllowScanDfsChan", s_setAllowScanDfsChan_pwf),
+                   SWLA_DM_PARAM_HDLR("EhtConfigCcfs0", s_setEhtConfigCcfs0_pwf),
+
+diff --git a/include/wld/wld_endpoint.h b/include/wld/wld_endpoint.h
+index 4eab85c..16b480b 100644
+--- a/include/wld/wld_endpoint.h
++++ b/include/wld/wld_endpoint.h
+@@ -201,6 +201,20 @@ amxd_status_t wld_ep_setSTADfsEnable_pwf(amxd_object_t* object,
+                                           amxc_var_t* const retval,
+                                           void* priv);
+
++amxd_status_t wld_ep_validateNPCAEnable_pvf(amxd_object_t* object,
++                                            amxd_param_t* param,
++                                            amxd_action_t reason,
++                                            const amxc_var_t* const args,
++                                            amxc_var_t* const retval,
++                                            void* priv);
++
++amxd_status_t wld_ep_setNPCAEnable_pwf(amxd_object_t* object,
++                                        amxd_param_t* param,
++                                        amxd_action_t reason,
++                                        const amxc_var_t* const args,
++                                        amxc_var_t* const retval,
++                                        void* priv);
++
+ /* AMX action write handler for EndPoint.CSwOpts (STA side) */
+ amxd_status_t wld_ep_setCSwOpts_pwf(amxd_object_t* object,
+                                      amxd_param_t* param,
+diff --git a/odl/wld_endpoint.odl b/odl/wld_endpoint.odl
+index cfe9b7a..104b1ba 100644
+--- a/odl/wld_endpoint.odl
++++ b/odl/wld_endpoint.odl
+@@ -920,6 +920,18 @@
+ 			default false;
+ 		}
+ 
++		/**
++		 * Request runtime NPCA enable/disable for this STA endpoint.
++		 * This sends the NPCA mode update to wpa_supplicant; it does not
++		 * configure hostapd or change the radio's NPCA O-Primary channel.
++		 * The supplicant applies the global command to NPCA-capable links.
++		 */
++		%volatile bool NPCAEnable {
++			on action validate call wld_ep_validateNPCAEnable_pvf;
++			on action write call wld_ep_setNPCAEnable_pwf;
++			default false;
++		}
++
+ 		/**
+ 		 * NOL (Non-Occupancy List) history for this STA endpoint.
+ 		 * Comma-separated list of DFS channels on which radar has ever been
+diff --git a/src/wld_endpoint.c b/src/wld_endpoint.c
+index f7ed0b8..6e61f59 100644
+--- a/src/wld_endpoint.c
++++ b/src/wld_endpoint.c
+@@ -451,6 +451,55 @@ amxd_status_t wld_ep_setSTADfsEnable_pwf(amxd_object_t* object,
+     return amxd_status_ok;
+ }
+
++amxd_status_t wld_ep_validateNPCAEnable_pvf(amxd_object_t* object,
++                                             amxd_param_t* param _UNUSED,
++                                             amxd_action_t reason _UNUSED,
++                                             const amxc_var_t* const args,
++                                             amxc_var_t* const retval _UNUSED,
++                                             void* priv _UNUSED) {
++    ASSERTS_FALSE(amxc_var_is_null(args), amxd_status_invalid_value, ME, "invalid args");
++    T_EndPoint* pEP = wld_ep_fromObj(object);
++    ASSERTI_NOT_NULL(pEP, amxd_status_invalid_value, ME, "No endpoint mapped");
++
++    if(amxc_var_dyncast(bool, args)) {
++        ASSERTS_NOT_NULL(pEP->pRadio, amxd_status_invalid_value, ME, "No radio mapped");
++        if(!pEP->pRadio->npcaSupport || !wld_rad_isNPCAConfigSupported(pEP->pRadio)) {
++            SAH_TRACEZ_ERROR(ME, "%s: NPCA is unsupported on this STA radio", pEP->Name);
++            return amxd_status_invalid_value;
++        }
++    }
++
++    return amxd_status_ok;
++}
++
++amxd_status_t wld_ep_setNPCAEnable_pwf(amxd_object_t* object,
++                                        amxd_param_t* param _UNUSED,
++                                        amxd_action_t reason _UNUSED,
++                                        const amxc_var_t* const args,
++                                        amxc_var_t* const retval _UNUSED,
++                                        void* priv _UNUSED) {
++    ASSERTS_FALSE(amxc_var_is_null(args), amxd_status_invalid_value, ME, "invalid args");
++    T_EndPoint* pEP = wld_ep_fromObj(object);
++    ASSERTI_NOT_NULL(pEP, amxd_status_unknown_error, ME, "No endpoint mapped");
++    ASSERTS_TRUE(wld_wpaCtrlInterface_isReady(pEP->wpaCtrlInterface),
++                 amxd_status_not_supported, ME,
++                 "%s: wpa_supplicant control interface is not ready", pEP->Name);
++
++    bool enable = amxc_var_dyncast(bool, args);
++    swl_rc_ne rc = wld_wpaCtrl_sendCmdFmtCheckResponse(pEP->wpaCtrlInterface,
++                                                       "OK", "NPCA %u",
++                                                       enable ? 1u : 0u);
++    if(!swl_rc_isOk(rc)) {
++        SAH_TRACEZ_WARNING(ME, "%s: wpa_supplicant NPCA %u command failed, rc=%d",
++                           pEP->Name, enable ? 1u : 0u, rc);
++        return amxd_status_unknown_error;
++    }
++
++    SAH_TRACEZ_INFO(ME, "%s: wpa_supplicant NPCA runtime state set to %u",
++                    pEP->Name, enable ? 1u : 0u);
++    return amxd_status_ok;
++}
++
+ /**
+  * @brief wld_ep_setCSwOpts_pwf - AMX action write handler for Endpoint.CSwOpts.
+  *
+-- 
+2.34.1

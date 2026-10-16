@@ -1,0 +1,108 @@
+From 206d3f3f63f7a2b90dc223a033bbeef869bed90c Mon Sep 17 00:00:00 2001
+From: Srajana <srajana@qti.qualcomm.com>
+Date: Fri, 30 Oct 2026 20:50:39 +0530
+Subject: [PATCH] pwhm: expose read-only NPCASupport on Wi-Fi Radio
+
+Read the NPCA capability from the UHR MAC capability advertised through nl80211 GET_WIPHY and expose it as the read-only Radio.NPCASupport data model parameter for the radio operating band.
+
+Signed-off-by: Srajana <srajana@qti.qualcomm.com>
+---
+ include/wld/wld.h                | 1 +
+ include/wld/wld_nl80211_types.h  | 1 +
+ odl/wld_radio.odl                | 5 +++++
+ src/Plugin/wifiGen_rad.c         | 1 +
+ src/nl80211/wld_nl80211_parser.c | 5 +++++
+ src/wld_radio.c                  | 2 ++
+ 6 files changed, 15 insertions(+)
+
+diff --git a/include/wld/wld.h b/include/wld/wld.h
+index c1032ae..e393beb 100644
+--- a/include/wld/wld.h
++++ b/include/wld/wld.h
+@@ -1562,6 +1562,7 @@ struct WLD_RADIO {
+     swl_channel_t channel;                         /* When set we set autoChannelEnable FALSE */
+     wld_channelChangeReason_e channelChangeReason; /* The cause of the last channel change */
+     int autoChannelSupported;
++    bool npcaSupport;
+     /**
+      * Indicates whether automatic channel selection is managed by an external process
+      * When set, autoChannelSetByUser will reflect the automatic channel selection state (enabled/disabled)
+diff --git a/include/wld/wld_nl80211_types.h b/include/wld/wld_nl80211_types.h
+index 2edcc03..be325de 100644
+--- a/include/wld/wld_nl80211_types.h
++++ b/include/wld/wld_nl80211_types.h
+@@ -204,6 +204,7 @@ typedef struct {
+     uint8_t uhrMacCapabilities[WLD_WIPHY_IFTYPE_MAX][6];
+     uint8_t uhrPhyCapabilities[WLD_WIPHY_IFTYPE_MAX][5];
+     bool uhrSupported[WLD_WIPHY_IFTYPE_MAX];                 /* UHR capability per interface type */
++    bool npcaSupport;                                                        //support Non-Primary Channel Access
+     swl_mcs_t mcsStds[SWL_MCS_STANDARD_MAX];                                //support mcs standards (each indexed on its relative enum)
+     swl_mcs_legacyIndex_m supportedDataTransmitRates;                       //supported data transmit rates
+ } wld_nl80211_bandDef_t;
+diff --git a/odl/wld_radio.odl b/odl/wld_radio.odl
+index 96b3c1f..6750b45 100644
+--- a/odl/wld_radio.odl
++++ b/odl/wld_radio.odl
+@@ -888,6 +888,11 @@ define probelist_t{
+ 		 * false. </p> */
+ 		%read-only bool AutoChannelSupported;
+ 
++		/**
++		 * Indicates whether Non-Primary Channel Access is supported by this radio.
++		 */
++		%read-only bool NPCASupport;
++
+ 		/**
+ 		 * <p>Indicates whether automatic channel selection is managed
+ 		 * by an external process. </p> */
+diff --git a/src/Plugin/wifiGen_rad.c b/src/Plugin/wifiGen_rad.c
+index 0279c8b..2d41c58 100644
+--- a/src/Plugin/wifiGen_rad.c
++++ b/src/Plugin/wifiGen_rad.c
+@@ -227,6 +227,7 @@ static void s_initialiseCapabilities(T_Radio* pRad, wld_nl80211_wiphyInfo_t* pWi
+     wld_rad_clearSuppDrvCaps(pRad);
+ 
+     ASSERT_NOT_NULL(pWiphyInfo, , ME, "NULL");
++    pRad->npcaSupport = pWiphyInfo->bands[pRad->operatingFrequencyBand].npcaSupport;
+     for(uint32_t i = 0; i < SWL_FREQ_BAND_MAX; i++) {
+         wld_nl80211_bandDef_t* pBand = &pWiphyInfo->bands[i];
+         if(pBand->nChans > 0) {
+diff --git a/src/nl80211/wld_nl80211_parser.c b/src/nl80211/wld_nl80211_parser.c
+index 2e706a5..5897048 100644
+--- a/src/nl80211/wld_nl80211_parser.c
++++ b/src/nl80211/wld_nl80211_parser.c
+@@ -817,6 +817,11 @@ static swl_rc_ne s_parseUhrAttrs(struct nlattr* tbBand[], wld_nl80211_bandDef_t*
+     nla_for_each_nested(nlIfType, tbBand[NL80211_BAND_ATTR_IFTYPE_DATA], rem) {
+         nla_parse(tbIfType, NL80211_BAND_IFTYPE_ATTR_UHR_CAP_NPCA, nla_data(nlIfType), nla_len(nlIfType), NULL);
+         if(!s_isSupportedNlIfType(tbIfType[NL80211_BAND_IFTYPE_ATTR_IFTYPES])) continue;
++        struct nlattr* uhrCapMacAttr = tbIfType[NL80211_BAND_IFTYPE_ATTR_UHR_CAP_MAC];
++        if((uhrCapMacAttr != NULL) && (nla_len(uhrCapMacAttr) >= 1)) {
++            const uint8_t* uhrCapMac = nla_data(uhrCapMacAttr);
++            pBand->npcaSupport |= ((uhrCapMac[0] & BIT(4)) != 0);
++        }
+         struct nlattr* mac = tbIfType[NL80211_BAND_IFTYPE_ATTR_UHR_CAP_MAC];
+         struct nlattr* phy = tbIfType[NL80211_BAND_IFTYPE_ATTR_UHR_CAP_PHY];
+         if(mac == NULL || phy == NULL) continue;
+diff --git a/src/wld_radio.c b/src/wld_radio.c
+index 21579c8..7b84408 100644
+--- a/src/wld_radio.c
++++ b/src/wld_radio.c
+@@ -2385,6 +2385,7 @@ void syncData_Radio2OBJ(amxd_object_t* object, T_Radio* pR, int set) {
+         swl_conv_transParamSetMask(&trans, "SupportedOperatingChannelBandwidth", pR->supportedChannelBandwidth, swl_radBw_str, SWL_RAD_BW_MAX);
+         swl_conv_transParamSetMask(&trans, "ApplicableOperatingChannelBandwidths", pR->applicableChannelBandwidths, swl_radBw_str, SWL_RAD_BW_MAX);
+         amxd_trans_set_int32_t(&trans, "AutoChannelSupported", pR->autoChannelSupported);
++        amxd_trans_set_bool(&trans, "NPCASupport", pR->npcaSupport);
+         amxd_trans_set_int32_t(&trans, "AutoChannelRefreshPeriod", pR->autoChannelRefreshPeriod);
+         amxd_trans_set_cstring_t(&trans, "MaxChannelBandwidth", Rad_SupBW[pR->maxChannelBandwidth]);
+         amxd_trans_set_cstring_t(&trans, "AutoBandwidthSelectMode", wld_rad_autoBwSelectMode_str[pR->autoBwSelectMode]);
+@@ -2836,6 +2837,7 @@ T_DEBUG_OBJ_STR VerifyRadio[] = {
+     {TPH_UINT32, "OperatingClass", TPH_UINT32, offsetof(T_Radio, operatingClass)},
+     {TPH_STR, "ChannelsInUse", TPH_STR, offsetof(T_Radio, channelsInUse)},
+     {TPH_BOOL, "AutoChannelSupported", TPH_INT32, offsetof(T_Radio, autoChannelSupported)},
++    {TPH_BOOL, "NPCASupport", TPH_BOOL, offsetof(T_Radio, npcaSupport)},
+     {TPH_BOOL, "AutoChannelEnable", TPH_BOOL, offsetof(T_Radio, autoChannelEnable)},
+     {TPH_INT32, "AutoChannelRefreshPeriod", TPH_INT32, offsetof(T_Radio, autoChannelRefreshPeriod)},
+     {TPH_INT32, "Channel", TPH_INT32, offsetof(T_Radio, channel)},
+-- 
+2.34.1
+
