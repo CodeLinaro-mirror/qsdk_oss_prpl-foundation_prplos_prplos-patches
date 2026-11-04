@@ -1,0 +1,43 @@
+From a7be7eb62408e1a04c5024749a66297bbf9c3d07 Mon Sep 17 00:00:00 2001
+From: Atchaya R <ratchaya@qti.qualcomm.com>
+Date: Tue, 3 Nov 2026 20:15:53 +0530
+Subject: [PATCH] pwhm: add fix to resolve DCS ignored interference issue when
+ dcs is simulated for FH when BH is enabled.
+
+Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
+---
+ src/nl80211/wld_hostapd_cfgFile.c | 17 ++++++++++++++---
+ 1 file changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/src/nl80211/wld_hostapd_cfgFile.c b/src/nl80211/wld_hostapd_cfgFile.c
+index 3670b56..bd1b84b 100644
+--- a/src/nl80211/wld_hostapd_cfgFile.c
++++ b/src/nl80211/wld_hostapd_cfgFile.c
+@@ -2461,10 +2461,21 @@ void wld_hostapd_cfgFile_setVapConfig(T_AccessPoint* pAP, swl_mapChar_t* vapConf
+     s_setVapWpsConfig(pAP, vapConfigMap);
+     s_setVapMultiApConf(pAP, vapConfigMap, multiAPConfig);
+ 
+-    /* DCS: write dcs_enable bitmask to hostapd config when non-zero.
++    /* DCS: write dcs_enable bitmask to hostapd config.
++     * The QCA driver sends DCS events to the last registered VAP on the radio,
++     * not necessarily the VAP that has DCS enabled. To ensure the event is
++     * processed regardless of which VAP receives it, propagate the effective
++     * dcs_enable bitmask (OR of all VAPs on the same radio) to every VAP config.
+      * Bit 0 = CW, Bit 1 = WLAN, Bit 2 = AWGN, Bit 4 = OBSS */
+-    if(pAP->DCS_Enable) {
+-        swl_mapCharFmt_addValInt32(vapConfigMap, "dcs_enable", (int32_t) pAP->DCS_Enable);
++    {
++        uint32_t effectiveDcsEnable = 0;
++        T_AccessPoint* pTmpAP = NULL;
++        wld_rad_forEachAp(pTmpAP, pAP->pRadio) {
++            effectiveDcsEnable |= pTmpAP->DCS_Enable;
++        }
++        if(effectiveDcsEnable) {
++            swl_mapCharFmt_addValInt32(vapConfigMap, "dcs_enable", (int32_t) effectiveDcsEnable);
++        }
+     }
+ 
+     /* Write disassoc_low_ack=1 to hostapd config when enabled */
+-- 
+2.34.1
+
