@@ -1,0 +1,18 @@
+From: Anjitha Nattayikkal <anattayi@qti.qualcomm.com>
+Subject: [PATCH] pwhm: use hostapd-supported SMD drain parameter
+
+The PWHM SMD config writer emits smd_dl_drain_time, which this platform's
+hostapd parser does not recognize. Emit uhr_dl_drain_duration_tu instead.
+The DownLinkDrainTime value remains in TUs and is otherwise unchanged.
+
+Signed-off-by: Anjitha Nattayikkal <anattayi@qti.qualcomm.com>
+---
+ src/nl80211/wld_hostapd_cfgFile.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/nl80211/wld_hostapd_cfgFile.c b/src/nl80211/wld_hostapd_cfgFile.c
+--- a/src/nl80211/wld_hostapd_cfgFile.c
++++ b/src/nl80211/wld_hostapd_cfgFile.c
+@@ -2382 +2382 @@ static void s_setSmdConfig(T_AccessPoint* pAP, swl_mapChar_t* vapConfigMap) {
+-        vapConfigMap, "smd_dl_drain_time",
++        vapConfigMap, "uhr_dl_drain_duration_tu",
