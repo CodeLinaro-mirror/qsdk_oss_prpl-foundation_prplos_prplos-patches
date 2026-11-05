@@ -146,3 +146,145 @@ index 24e1be5..78e0922 100644
 -- 
 2.34.1
 
+diff --git a/odl/wld_radio.odl b/odl/wld_radio.odl
+index f107e95..f1aaba8 100644
+--- a/odl/wld_radio.odl
++++ b/odl/wld_radio.odl
+@@ -4082,28 +4082,40 @@ define probelist_t{
+ 				 * Indicates whether the AP supports Seamless Mobility Domain (SMD).
+ 				 * Source: NL80211_EXT_FEATURE_SMD_SUPPORT_AP.
+ 				 */
+-				%read-only bool SMDCapable;
++				%read-only bool SMDCapable {
++					on action read call wld_rad_getWifi8ApRoleSupport_prf;
++				}
+ 				/**
+ 				 * Indicates whether the AP supports downlink forwarding for SMD.
+ 				 * Source: NL80211_EXT_FEATURE_SMD_SUPPORT_DL_PKT_FRWRD.
+ 				 */
+-				%read-only bool SMDDLForwarding;
++				%read-only bool SMDDLForwarding {
++					on action read call wld_rad_getWifi8ApRoleSupport_prf;
++				}
+ 				/**
+ 				 * Indicates support for Per-SMD PTK mode.
+ 				 */
+-				%read-only bool PerSMDPTKSupport;
++				%read-only bool PerSMDPTKSupport {
++					on action read call wld_rad_getWifi8ApRoleSupport_prf;
++				}
+ 				/**
+ 				 * Indicates support for Per-AP PTK mode.
+ 				 */
+-				%read-only bool PerAPPTKSupport;
++				%read-only bool PerAPPTKSupport {
++					on action read call wld_rad_getWifi8ApRoleSupport_prf;
++				}
+ 				/**
+ 				 * Indicates support for Per-AP MAC SAP.
+ 				 */
+-				%read-only bool PerAPMACSAPSupport;
++				%read-only bool PerAPMACSAPSupport {
++					on action read call wld_rad_getWifi8ApRoleSupport_prf;
++				}
+ 				/**
+ 				 * Indicates support for Per-SMD MAC SAP.
+ 				 */
+-				%read-only bool PerSMDMacSapSupport;
++				%read-only bool PerSMDMacSapSupport {
++					on action read call wld_rad_getWifi8ApRoleSupport_prf;
++				}
+ 				%read-only bool NPCAConfigurationSupport;
+ 				%read-only bool ELRRxSupport;
+ 				%read-only bool ELRTxSupport;
+diff --git a/src/Plugin/wifiGen_rad.c b/src/Plugin/wifiGen_rad.c
+index 5fefee8..7c385f8 100644
+--- a/src/Plugin/wifiGen_rad.c
++++ b/src/Plugin/wifiGen_rad.c
+@@ -881,12 +881,21 @@ int wifiGen_rad_supports(T_Radio* pRad, char* buf _UNUSED, int bufsize _UNUSED)
+         }
+     }
+ 
+-    pRad->cap.apCap8.smdCapable = wiphyInfo.extCapas.smdCapable;
++    bool smdSupported = wiphyInfo.extCapas.smdCapable || wiphyInfo.extCapas.smdDlForwarding;
++    pRad->cap.apCap8.smdCapable = smdSupported;
+     pRad->cap.apCap8.smdDlForwarding = wiphyInfo.extCapas.smdDlForwarding;
+-    pRad->cap.apCap8.perSmdPtkSupport = false;
+-    pRad->cap.apCap8.perApPtkSupport = false;
+-    pRad->cap.apCap8.perApMacSapSupport = false;
+-    pRad->cap.apCap8.perSmdMacSapSupport = false;
++    pRad->cap.apCap8.perSmdPtkSupport = smdSupported;
++    pRad->cap.apCap8.perApPtkSupport = smdSupported;
++    pRad->cap.apCap8.perApMacSapSupport = smdSupported;
++    pRad->cap.apCap8.perSmdMacSapSupport = smdSupported;
++    SAH_TRACEZ_INFO(ME, "%s: SMD radio capabilities from GET_WIPHY: smd=%u dlFwd=%u perSmdPtk=%u perApPtk=%u perApMacSap=%u perSmdMacSap=%u",
++                       pRad->Name,
++                       pRad->cap.apCap8.smdCapable,
++                       pRad->cap.apCap8.smdDlForwarding,
++                       pRad->cap.apCap8.perSmdPtkSupport,
++                       pRad->cap.apCap8.perApPtkSupport,
++                       pRad->cap.apCap8.perApMacSapSupport,
++                       pRad->cap.apCap8.perSmdMacSapSupport);
+ 
+     SAH_TRACEZ_OUT(ME);
+     return SWL_RC_OK;
+diff --git a/src/wld_radio.c b/src/wld_radio.c
+index 78e0922..b7b8f53 100644
+--- a/src/wld_radio.c
++++ b/src/wld_radio.c
+@@ -344,6 +344,55 @@ amxd_status_t _wld_rad_getDscpSupport_prf(amxd_object_t* object,
+     return amxd_status_ok;
+ }
+ 
++amxd_status_t _wld_rad_getWifi8ApRoleSupport_prf(amxd_object_t* object,
++                                                 amxd_param_t* param,
++                                                 amxd_action_t reason,
++                                                 const amxc_var_t* const args _UNUSED,
++                                                 amxc_var_t* const retval,
++                                                 void* priv _UNUSED) {
++    ASSERTS_NOT_NULL(param, amxd_status_unknown_error, ME, "NULL");
++    ASSERTS_EQUALS(reason, action_param_read, amxd_status_function_not_implemented, ME, "not impl");
++
++    amxd_object_t* capObj = amxd_object_get_parent(object);
++    amxd_object_t* radioObj = (capObj != NULL) ? amxd_object_get_parent(capObj) : NULL;
++    ASSERTS_NOT_NULL(radioObj, amxd_status_ok, ME, "no radio object");
++    T_Radio* pR = wld_rad_fromObj(radioObj);
++    ASSERTS_NOT_NULL(pR, amxd_status_ok, ME, "no radio mapped");
++
++    const char* paramName = amxd_param_get_name(param);
++    bool value = false;
++    if((paramName != NULL) && (strcmp(paramName, "SMDCapable") == 0)) {
++        value = pR->cap.apCap8.smdCapable;
++    } else if((paramName != NULL) && (strcmp(paramName, "SMDDLForwarding") == 0)) {
++        value = pR->cap.apCap8.smdDlForwarding;
++    } else if((paramName != NULL) && (strcmp(paramName, "PerSMDPTKSupport") == 0)) {
++        value = pR->cap.apCap8.perSmdPtkSupport;
++    } else if((paramName != NULL) && (strcmp(paramName, "PerAPPTKSupport") == 0)) {
++        value = pR->cap.apCap8.perApPtkSupport;
++    } else if((paramName != NULL) && (strcmp(paramName, "PerAPMACSAPSupport") == 0)) {
++        value = pR->cap.apCap8.perApMacSapSupport;
++    } else if((paramName != NULL) && (strcmp(paramName, "PerSMDMacSapSupport") == 0)) {
++        value = pR->cap.apCap8.perSmdMacSapSupport;
++    } else {
++        SAH_TRACEZ_WARNING(ME, "%s: unexpected WiFi8 AP role capability param %s",
++                           pR->Name, paramName ? paramName : "?");
++        return amxd_status_invalid_arg;
++    }
++
++    SAH_TRACEZ_INFO(ME, "%s: WiFi8APRole DM read %s=%u (smd=%u dlFwd=%u perSmdPtk=%u perApPtk=%u perApMacSap=%u perSmdMacSap=%u)",
++                       pR->Name,
++                       paramName ? paramName : "?",
++                       value,
++                       pR->cap.apCap8.smdCapable,
++                       pR->cap.apCap8.smdDlForwarding,
++                       pR->cap.apCap8.perSmdPtkSupport,
++                       pR->cap.apCap8.perApPtkSupport,
++                       pR->cap.apCap8.perApMacSapSupport,
++                       pR->cap.apCap8.perSmdMacSapSupport);
++    amxc_var_set(bool, retval, value);
++    return amxd_status_ok;
++}
++
+ amxd_status_t _wld_rad_validateChannel_pvf(amxd_object_t* object _UNUSED,
+                                            amxd_param_t* param,
+                                            amxd_action_t reason _UNUSED,
