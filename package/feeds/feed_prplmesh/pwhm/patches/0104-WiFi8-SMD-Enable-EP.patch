@@ -1,0 +1,116 @@
+From: Anjitha Nattayikkal <anattayi@qti.qualcomm.com>
+Subject: [PATCH] pwhm: add SSID SMDEnable policy switch
+
+Expose SMDEnable on Device.WiFi.SSID.{i} and use it as the gate for emitting
+SMD settings to hostapd or wpa_supplicant. APs receive smd_ap and the SMD
+policy fields only when enabled; station configs receive smd_enabled, smd_id,
+and smd_ptk_mode when enabled. Rebuild and reload the relevant config when the
+flag changes.
+
+Signed-off-by: Anjitha Nattayikkal <anattayi@qti.qualcomm.com>
+---
+ odl/wld_ssid.odl                          |  4 ++++
+ src/nl80211/wld_hostapd_cfgFile.c         |  9 ++++-----
+ src/nl80211/wld_wpaSupp_cfgFile.c         | 13 +++++++++++++
+ src/wld_ssid.c                            | 16 +++++++++++++++-
+ 4 files changed, 36 insertions(+), 6 deletions(-)
+
+diff --git a/odl/wld_ssid.odl b/odl/wld_ssid.odl
+--- a/odl/wld_ssid.odl
++++ b/odl/wld_ssid.odl
+@@ -258,6 +258,10 @@
+ 		%persistent string MACAddress{
+ 			on action validate call is_valid_macaddr;
+ 		}
++		/**
++		 * Enable SMD policy configuration from the SMD Policy Config TLV.
++		 */
++		%persistent bool SMDEnable;
+ 		/**
+ 		 * Unique MAC address identifying the SMD.
+ 		 */
+diff --git a/src/nl80211/wld_hostapd_cfgFile.c b/src/nl80211/wld_hostapd_cfgFile.c
+--- a/src/nl80211/wld_hostapd_cfgFile.c
++++ b/src/nl80211/wld_hostapd_cfgFile.c
+@@ -2271,3 +2271,7 @@ static void s_setSmdConfig(T_AccessPoint* pAP, swl_mapChar_t* vapConfigMap) {
+     amxd_object_t* ssidObject = pAP->pSSID->pBus;
++    if(!amxd_object_get_bool(ssidObject, "SMDEnable", NULL)) {
++        return;
++    }
++
+     char* smdIdentifier =
+         amxd_object_get_cstring_t(ssidObject, "SMDMACAddress", NULL);
+@@ -2274,6 +2278,1 @@ static void s_setSmdConfig(T_AccessPoint* pAP, swl_mapChar_t* vapConfigMap) {
+-    if(swl_str_isEmpty(smdIdentifier)) {
+-        free(smdIdentifier);
+-        return;
+-    }
+-
+     swl_mapCharFmt_addValInt32(vapConfigMap, "smd_ap", 1);
+     swl_mapChar_add(vapConfigMap, "smd_identifier", smdIdentifier);
+     swl_mapCharFmt_addValInt32(
+         vapConfigMap, "smd_max_peer_apmlds",
+diff --git a/src/nl80211/wld_wpaSupp_cfgFile.c b/src/nl80211/wld_wpaSupp_cfgFile.c
+--- a/src/nl80211/wld_wpaSupp_cfgFile.c
++++ b/src/nl80211/wld_wpaSupp_cfgFile.c
+@@ -229,5 +229,18 @@ static swl_rc_ne s_setWpaSuppNetworkConfig(T_EndPoint* pEP, wld_wpaSupp_config_t* config) {
+     swl_mapChar_add(network, "scan_ssid", "1");
+ 
++    if((pEP->pSSID != NULL) && (pEP->pSSID->pBus != NULL) &&
++       amxd_object_get_bool(pEP->pSSID->pBus, "SMDEnable", NULL)) {
++        amxd_object_t* ssidObject = pEP->pSSID->pBus;
++        char* smdIdentifier =
++            amxd_object_get_cstring_t(ssidObject, "SMDMACAddress", NULL);
++        swl_mapCharFmt_addValInt32(network, "smd_enabled", 1);
++        swl_mapChar_add(network, "smd_id", smdIdentifier);
++        free(smdIdentifier);
++        swl_mapCharFmt_addValInt32(
++            network, "smd_ptk_mode",
++            amxd_object_get_bool(ssidObject, "PtkMode", NULL) ? 1 : 0);
++    }
++
+     char ssid[SSID_NAME_LEN + 2] = {0};
+     swl_str_catFormat(ssid, sizeof(ssid), "\"%s\"", epProfile->SSID);
+     swl_mapChar_add(network, "ssid", ssid);
+diff --git a/src/wld_ssid.c b/src/wld_ssid.c
+--- a/src/wld_ssid.c
++++ b/src/wld_ssid.c
+@@ -80,2 +80,4 @@
+ #include "wld_rad_hostapd_api.h"
++#include "wld_wpaSupp_cfgFile.h"
++#include "wld_wpaSupp_ep_api.h"
+ #include "swl/swl_assert.h"
+@@ -1157,4 +1157,4 @@
+-/* SMD policy changes require an immediate hostapd configuration update. */
++/* SMD policy changes require an immediate AP or station configuration update. */
+ static void s_setSmdConfig_pwf(void* priv _UNUSED, amxd_object_t* object,
+                                amxd_param_t* param _UNUSED,
+                                const amxc_var_t* const newValue _UNUSED) {
+@@ -1169,6 +1169,17 @@ static void s_setSmdConfig_pwf(void* priv _UNUSED, amxd_object_t* object,
+             SAH_TRACEZ_WARNING(ME, "%s: failed to reload hostapd after SMD policy change", pSSID->Name);
+         }
+     }
++
++    T_EndPoint* pEP = pSSID->ENDP_HOOK;
++    if((pEP != NULL) && (pEP->pRadio != NULL) && (pEP->wpaSupp != NULL) &&
++       wld_rad_isActive(pEP->pRadio)) {
++        SAH_TRACEZ_INFO(ME, "%s: SMD policy changed, reload wpa_supplicant config", pSSID->Name);
++        if(wld_wpaSupp_cfgFile_createExt(pEP) < SWL_RC_OK) {
++            SAH_TRACEZ_WARNING(ME, "%s: failed to write wpa_supplicant config after SMD policy change", pSSID->Name);
++        } else if(wld_wpaSupp_ep_reconfigure(pEP) < SWL_RC_OK) {
++            SAH_TRACEZ_WARNING(ME, "%s: failed to reload wpa_supplicant after SMD policy change", pSSID->Name);
++        }
++    }
+ }
+ /**
+  * Write handler for MAC address settings.
+@@ -1235,6 +1248,7 @@ SWLA_DM_HDLRS(sSsidDmHdlrs,
+               ARR(SWLA_DM_PARAM_HDLR("SMDMACAddress", s_setSmdConfig_pwf),
+                   SWLA_DM_PARAM_HDLR("MaxPreparedAPMLDs", s_setSmdConfig_pwf),
+                   SWLA_DM_PARAM_HDLR("DLDataForwarding", s_setSmdConfig_pwf),
++                  SWLA_DM_PARAM_HDLR("SMDEnable", s_setSmdConfig_pwf),
+                   SWLA_DM_PARAM_HDLR("PtkMode", s_setSmdConfig_pwf),
+                   SWLA_DM_PARAM_HDLR("SMDType", s_setSmdConfig_pwf),
+                   SWLA_DM_PARAM_HDLR("ExecutionTimeout", s_setSmdConfig_pwf),
+-- 
+2.34.1
