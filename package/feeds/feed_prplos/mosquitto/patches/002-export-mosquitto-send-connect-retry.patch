@@ -1,0 +1,24 @@
+From: Anjitha Nattayikkal <anattayi@qti.qualcomm.com>
+Subject: [PATCH] tr181-mqtt: support selectable hex payload encoding
+
+mosquitto: Export asynchronous connect retry API
+
+  The downstream MQTT v5 asynchronous-connect change adds
+  mosquitto_send_connect_retry(), but the symbol was missing from
+  libmosquitto's version script. Export it so applications can resolve
+  the API from the shared library.
+
+  Set PKG_RELEASE to 3 so the package is rebuilt with the updated export.
+
+Signed-off-by: Anjitha Nattayikkal <anattayi@qti.qualcomm.com>
+=========================================
+
+--- a/lib/linker.version
++++ b/lib/linker.version
+@@ -145,5 +145,6 @@
+ MOSQ_2.0 {
+     global:
+         mosquitto_connect_bind_async_v5;
+         mosquitto_send_connect;
++        mosquitto_send_connect_retry;
+ } MOSQ_1.7;
