@@ -1,0 +1,55 @@
+From: Kartheek E <karte@qti.qualcomm.com>
+Subject: [PATCH] pwhm: add SSID SMDPartnerMACAddress policy field
+
+Expose the SMD partner AP MLD MAC address on Device.WiFi.SSID.{i}.
+
+Signed-off-by: Kartheek E <karte@qti.qualcomm.com>
+---
+ odl/wld_ssid.odl                  | 7 +++++++
+ src/nl80211/wld_hostapd_cfgFile.c | 6 ++++++
+ src/wld_ssid.c                    | 1 +
+ 3 files changed, 14 insertions(+)
+
+--- a/odl/wld_ssid.odl
++++ b/odl/wld_ssid.odl
+@@ -270,6 +270,13 @@
+ 		}
+ 
+ 		/**
++		 * MAC address of a partner AP MLD that belongs to the same SMD group.
++		 */
++		%persistent string SMDPartnerMACAddress{
++			on action validate call is_valid_macaddr;
++		}
++
++		/**
+ 		 * The maximum number of prepared target AP MLDs.
+ 		 */
+ 		%persistent uint32 MaxPreparedAPMLDs{
+--- a/src/nl80211/wld_hostapd_cfgFile.c
++++ b/src/nl80211/wld_hostapd_cfgFile.c
+@@ -2370,6 +2370,12 @@
+         amxd_object_get_cstring_t(ssidObject, "SMDMACAddress", NULL);
+     swl_mapCharFmt_addValInt32(vapConfigMap, "smd_ap", 1);
+     swl_mapChar_add(vapConfigMap, "smd_identifier", smdIdentifier);
++    char* smdPartner =
++        amxd_object_get_cstring_t(ssidObject, "SMDPartnerMACAddress", NULL);
++    if(!swl_str_isEmpty(smdPartner)) {
++        swl_mapChar_add(vapConfigMap, "smd_partner", smdPartner);
++    }
++    free(smdPartner);
+     swl_mapCharFmt_addValInt32(
+         vapConfigMap, "smd_max_peer_apmlds",
+         (int32_t) amxd_object_get_uint32_t(ssidObject, "MaxPreparedAPMLDs", NULL));
+--- a/src/wld_ssid.c
++++ b/src/wld_ssid.c
+@@ -1256,6 +1256,7 @@
+ 
+ SWLA_DM_HDLRS(sSsidDmHdlrs,
+               ARR(SWLA_DM_PARAM_HDLR("SMDMACAddress", s_setSmdConfig_pwf),
++                  SWLA_DM_PARAM_HDLR("SMDPartnerMACAddress", s_setSmdConfig_pwf),
+                   SWLA_DM_PARAM_HDLR("MaxPreparedAPMLDs", s_setSmdConfig_pwf),
+                   SWLA_DM_PARAM_HDLR("DLDataForwarding", s_setSmdConfig_pwf),
+                   SWLA_DM_PARAM_HDLR("SMDEnable", s_setSmdConfig_pwf),
+-- 
+2.34.1
