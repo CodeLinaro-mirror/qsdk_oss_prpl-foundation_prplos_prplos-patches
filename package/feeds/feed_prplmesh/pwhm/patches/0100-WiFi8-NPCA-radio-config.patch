@@ -9,13 +9,15 @@ Signed-off-by: Srajana <srajana@qti.qualcomm.com>
 ---
  include/wld/wld.h                 |   3 +
  include/wld/wld_endpoint.h        |  14 +++
+ include/wld/wld_rad_hostapd_api.h |   1 +
  include/wld/wld_radio.h           |   1 +
  odl/wld_endpoint.odl              |  12 +++
  odl/wld_radio.odl                 |  32 ++++++++
  src/nl80211/wld_hostapd_cfgFile.c |   7 ++++
+ src/nl80211/wld_rad_hostapd_api.c |  37 ++++++++++++++++
  src/wld_endpoint.c                |  49 ++++++++++
- src/wld_radio.c                   | 169 ++++++++++++++++++++++++++++++++++++
- 8 files changed, 287 insertions(+)
+ src/wld_radio.c                   | 174 +++++++++++++++++++++++++++++++++++++
+ 10 files changed, 330 insertions(+)
 
 diff --git a/include/wld/wld.h b/include/wld/wld.h
 index 1f4b9a6..e393beb 100644
@@ -43,6 +45,19 @@ index 9782b18..135753e 100644
  
  /**
   * @Brief Returns true when a valid SSID.MLDUnits is required in order
+diff --git a/include/wld/wld_rad_hostapd_api.h b/include/wld/wld_rad_hostapd_api.h
+index c9ad12f..8cc6213 100644
+--- a/include/wld/wld_rad_hostapd_api.h
++++ b/include/wld/wld_rad_hostapd_api.h
+@@ -71,6 +71,7 @@ wld_secDmn_action_rc_ne wld_rad_hostapd_setChannel(T_Radio* pR);
+ void wld_rad_hostapd_set6GHzPowerMode(T_Radio* pR);
+ wld_secDmn_action_rc_ne wld_rad_hostapd_setMiscParams(T_Radio* pR);
+ swl_rc_ne wld_rad_hostapd_switchChannel(T_Radio* pR);
++swl_rc_ne wld_rad_hostapd_updateNpcaConfig(T_Radio* pR);
+ swl_rc_ne wld_rad_hostapd_reload(T_Radio* pR);
+ swl_rc_ne wld_rad_hostapd_reconfigure(T_Radio* pR);
+ swl_rc_ne wld_rad_hostapd_enable(T_Radio* pR);
+
 diff --git a/odl/wld_radio.odl b/odl/wld_radio.odl
 index 3fb1cc9..6750b45 100644
 --- a/odl/wld_radio.odl
@@ -104,11 +119,59 @@ index 2a8e07c..0e784d7 100644
      }
      if(enableRad11be) {
          /* ieee80211be: Whether IEEE 802.11be (EHT) is enabled
+diff --git a/src/nl80211/wld_rad_hostapd_api.c b/src/nl80211/wld_rad_hostapd_api.c
+index d8f8f7a..f6e4a3d 100644
+--- a/src/nl80211/wld_rad_hostapd_api.c
++++ b/src/nl80211/wld_rad_hostapd_api.c
+@@ -264,6 +264,43 @@ swl_rc_ne wld_rad_hostapd_switchChannel(T_Radio* pR) {
+     return SWL_RC_OK;
+ }
+ 
++/**
++ * @brief push NPCA config live through hostapd's runtime UHR-feature control,
++ *        avoiding RELOAD_CONFIG (which can cascade a station flush to
++ *        MLD partner-linked radios)
++ *
++ * @param pR radio
++ *
++ * @return SWL_RC_OK when hostapd accepts the runtime command;
++ *         SWL_RC_NOT_IMPLEMENTED/SWL_RC_ERROR when it cannot be sent.
++ *         A successful reply does not itself confirm driver application.
++ */
++swl_rc_ne wld_rad_hostapd_updateNpcaConfig(T_Radio* pR) {
++    ASSERT_NOT_NULL(pR, SWL_RC_INVALID_PARAM, ME, "NULL");
++    T_AccessPoint* primaryVap = wld_rad_hostapd_getCfgMainVap(pR);
++    ASSERT_NOT_NULL(primaryVap, SWL_RC_INVALID_PARAM, ME, "NULL");
++
++    char cmd[128] = {'\0'};
++    if(!pR->npcaEnable) {
++        swl_str_catFormat(cmd, sizeof(cmd), "UPDATE_UHR_FEATURES NPCA enable=0");
++    } else if(pR->npcaPrimaryChannel != 0) {
++        swl_str_catFormat(cmd, sizeof(cmd),
++                           "UPDATE_UHR_FEATURES NPCA enable=1 primary_chan=%u bitmap=0x%x",
++                           pR->npcaPrimaryChannel, pR->npcaPunctureBitmap);
++    } else {
++        // enabled but no primary channel chosen yet: hostapd requires primary_chan
++        // when enable=1, so there is nothing valid to push live yet
++        return SWL_RC_NOT_IMPLEMENTED;
++    }
++
++    bool ret = wld_ap_hostapd_sendCommand(primaryVap, cmd, "update NPCA config");
++    if(ret) {
++        return SWL_RC_OK;
++    }
++
++    return SWL_RC_ERROR;
++}
++
+ /**
+  * @brief reload hostapd from memory
+  *
 diff --git a/src/wld_radio.c b/src/wld_radio.c
 index d5bf1ef..7b84408 100644
 --- a/src/wld_radio.c
 +++ b/src/wld_radio.c
-@@ -6560,6 +6560,172 @@ static void s_setDiscardAwgnEvent_pwf(void* priv _UNUSED, amxd_object_t* object,
+@@ -6560,6 +6560,177 @@ static void s_setDiscardAwgnEvent_pwf(void* priv _UNUSED, amxd_object_t* object,
      SAH_TRACEZ_OUT(ME);
  }
  
@@ -205,16 +268,21 @@ index d5bf1ef..7b84408 100644
 +static void s_applyNPCAConfig_pwf(T_Radio* pRad) {
 +    ASSERTS_NOT_NULL(pRad, , ME, "NULL");
 +
-+    wld_rad_doSync(pRad);
++    /*
++     * The DM setters already updated pRad. Do not schedule a radio sync for
++     * NPCA runtime changes: it can trigger an MLO toggle/re-add and interrupt
++     * associated stations.
++     */
++    wld_hostapd_cfgFile_createExt(pRad);
 +    if(!wld_rad_isActive(pRad)) {
 +        return;
 +    }
 +
-+    wld_hostapd_cfgFile_createExt(pRad);
-+    if(wld_rad_hostapd_reconfigure(pRad) < SWL_RC_OK) {
++    swl_rc_ne rc = wld_rad_hostapd_updateNpcaConfig(pRad);
++    if(rc < SWL_RC_OK) {
 +        SAH_TRACEZ_WARNING(ME,
-+                           "%s: failed to reload hostapd after NPCA config change",
-+                           pRad->Name);
++                           "%s: live NPCA update failed (rc=%d); hostapd left running to preserve stations",
++                           pRad->Name, rc);
 +    }
 +}
 +
@@ -281,7 +349,7 @@ index d5bf1ef..7b84408 100644
  /**
   * @brief Handler for AllowScanDfsChan parameter change on the Radio object.
   *
-@@ -6806,5 +6972,8 @@ SWLA_DM_HDLRS(sRadioDmHdlrs,
+@@ -6806,5 +6977,8 @@ SWLA_DM_HDLRS(sRadioDmHdlrs,
                    SWLA_DM_PARAM_HDLR("BasicDataTransmitRates", s_setBasicDataTransmitRates_pwf),
                    SWLA_DM_PARAM_HDLR("PowerType", s_setPowerType_pwf),
                    SWLA_DM_PARAM_HDLR("DiscardAwgnEvent", s_setDiscardAwgnEvent_pwf),
