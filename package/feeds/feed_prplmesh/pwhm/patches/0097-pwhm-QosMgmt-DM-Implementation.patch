@@ -1074,11 +1074,6 @@ index e88c395..24e1be5 100644
  amxd_status_t _wld_rad_validateChannel_pvf(amxd_object_t* object _UNUSED,
                                             amxd_param_t* param,
                                             amxd_action_t reason _UNUSED,
-@@ -7671,4 +7687,3 @@ amxd_status_t _getEHTOperations(amxd_object_t* object,
-     SAH_TRACEZ_OUT(ME);
-     return amxd_status_ok;
- }
--
 diff --git a/src/ApMgt/wld_ap_qosmgmt.c b/src/ApMgt/wld_ap_qosmgmt.c
 new file mode 100644
 index 0000000..5d8e934
