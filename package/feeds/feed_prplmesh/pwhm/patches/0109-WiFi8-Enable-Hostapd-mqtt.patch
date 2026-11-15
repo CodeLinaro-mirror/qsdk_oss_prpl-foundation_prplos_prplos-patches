@@ -1,0 +1,72 @@
+From: Anjitha Nattayikkal <anattayi@qti.qualcomm.com>
+Subject: [PATCH] pwhm: make hostapd MQTT configurable per radio
+
+Add the persistent Radio.MQTTEnable parameter. When enabled, include
+mqtt_enabled=1 and the local test broker address/port in the hostapd radio
+configuration. Changing the parameter rewrites the config and restarts the
+active radio so hostapd initializes or deinitializes its MQTT transport.
+
+Signed-off-by:: Anjitha Nattayikkal <anattayi@qti.qualcomm.com>
+---
+ odl/wld_radio.odl                  |  5 +++++
+ src/nl80211/wld_hostapd_cfgFile.c |  5 +++++
+ src/wld_radio.c                   | 13 +++++++++++++
+ 3 files changed, 23 insertions(+)
+
+diff --git a/odl/wld_radio.odl b/odl/wld_radio.odl
+--- a/odl/wld_radio.odl
++++ b/odl/wld_radio.odl
+@@ -708,6 +708,11 @@
+ 			default false;
+ 		}
+ 
++		/** Enable MQTT transport in hostapd for this radio. */
++		%persistent bool MQTTEnable {
++			default false;
++		}
++
+ 		/**
+ 		 * <p>The maximum PHY bit rate supported by this interface
+ 		 * (expressed in Mbps).</p>
+
+diff --git a/src/wld_radio.c b/src/wld_radio.c
+--- a/src/wld_radio.c
++++ b/src/wld_radio.c
+@@ -6604,1 +6604,13 @@
++static void s_setMqttEnable_pwf(void* priv _UNUSED, amxd_object_t* object,
++                                amxd_param_t* param _UNUSED,
++                                const amxc_var_t* const newValue _UNUSED) {
++    T_Radio* pRad = wld_rad_fromObj(object);
++    ASSERTS_NOT_NULL(pRad, , ME, "NULL");
++    SAH_TRACEZ_INFO(ME, "%s: MQTTEnable changed, rewriting hostapd config", pRad->Name);
++    wld_hostapd_cfgFile_createExt(pRad);
++    if(wld_rad_isActive(pRad)) {
++        wld_rad_doCommitIfUnblocked(pRad);
++    }
++}
++
+ SWLA_DM_HDLRS(sRadioDmHdlrs,
+@@ -6612,4 +6624,5 @@ SWLA_DM_HDLRS(sRadioDmHdlrs,
+                   SWLA_DM_PARAM_HDLR("WPS_Enrollee_Mode", s_setWPSEnrolMode_pwf),
+                   SWLA_DM_PARAM_HDLR("KickRoamingStation", s_setKickRoamSta_pwf),
++                  SWLA_DM_PARAM_HDLR("MQTTEnable", s_setMqttEnable_pwf),
+                   SWLA_DM_PARAM_HDLR("ExternalAcsMgmt", s_setExternalAcsMgmt_pwf),
+                   SWLA_DM_PARAM_HDLR("AutoChannelEnable", s_setAutoChannelEnable_pwf),
+
+diff --git a/src/nl80211/wld_hostapd_cfgFile.c b/src/nl80211/wld_hostapd_cfgFile.c
+--- a/src/nl80211/wld_hostapd_cfgFile.c
++++ b/src/nl80211/wld_hostapd_cfgFile.c
+@@ -261,6 +261,11 @@ void wld_hostapd_cfgFile_setRadioConfig(T_Radio* pRad, swl_mapChar_t* radConfigMap) {
+     ASSERTS_NOT_NULL(radConfigMap, , ME, "NULL");
+     ASSERTS_NOT_NULL(pRad, , ME, "NULL");
+     ASSERTW_TRUE(pRad->nrPossibleChannels > 0, , ME, "%s: rad has no possible channels", pRad->Name);
++    if((pRad->pBus != NULL) && amxd_object_get_bool(pRad->pBus, "MQTTEnable", NULL)) {
++        swl_mapCharFmt_addValInt32(radConfigMap, "mqtt_enabled", 1);
++        swl_mapChar_add(radConfigMap, "mqtt_broker_host", "127.0.0.1");
++        swl_mapCharFmt_addValInt32(radConfigMap, "mqtt_broker_port", 1883);
++    }
+     swl_mapChar_add(radConfigMap, "driver", "nl80211");
+     swl_mapCharFmt_addValInt32(radConfigMap, "logger_syslog", 127);
+     swl_mapCharFmt_addValInt32(radConfigMap, "logger_syslog_level", 2);
+-- 
+2.34.1
