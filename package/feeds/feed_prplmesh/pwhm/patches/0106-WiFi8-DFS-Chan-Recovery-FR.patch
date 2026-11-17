@@ -1,0 +1,249 @@
+From d1b49ec688faae89e645b246e137651cd3289c28 Mon Sep 17 00:00:00 2001
+From: VedhaLoganathan <vedhaval@qti.qualcomm.com>
+Date: Thu, 12 Nov 2026 11:52:00 +0530
+Subject: [PATCH] pwhm: WiFi8 DFS Channel Recovery FeatureRequest
+
+Signed-off-by: VedhaLoganathan <vedhaval@qti.qualcomm.com>
+
+Implemented new TR181 DM to handle the DFS Channel Recovery post NOL period
+
+Change-Id: I5ff372d6ee7e2ec606f73b93824aa23dedaa270a
+---
+
+diff --git a/include/wld/wld_rad_hostapd_api.h b/include/wld/wld_rad_hostapd_api.h
+index 8cc6213..2f5ca65 100644
+--- a/include/wld/wld_rad_hostapd_api.h
++++ b/include/wld/wld_rad_hostapd_api.h
+@@ -79,6 +79,7 @@ swl_rc_ne wld_rad_hostapd_disable(T_Radio* pR);
+ swl_rc_ne wld_rad_hostapd_addConf(T_Radio* pR);
+ swl_rc_ne wld_rad_hostapd_removeConf(T_Radio* pR);
+ swl_trl_e wld_rad_hostapd_getCfgParamSupp(T_Radio* pRad, const char* param);
++swl_rc_ne wld_rad_hostapd_switchChannelExt(T_Radio* pR, const swl_chanspec_t* chanspec);
+ T_AccessPoint* wld_rad_hostapd_getFirstConnectedVap(T_Radio* pRad);
+ T_AccessPoint* wld_rad_hostapd_getSavedMainVap(T_Radio* pRad);
+ T_AccessPoint* wld_rad_hostapd_getCfgMainVap(T_Radio* pRad);
+diff --git a/odl/wld_accesspoint.odl b/odl/wld_accesspoint.odl
+index 1f2c08c..9897c21 100644
+--- a/odl/wld_accesspoint.odl
++++ b/odl/wld_accesspoint.odl
+@@ -366,6 +366,17 @@ define rrm_t{
+ 			default true;
+ 		}
+ 
++		/**
++		 * Enable hostapd DFS channel recovery on this AP/link.
++		 * This maps to hostapd "SET dfs_chan_recovery <0|1>" on the
++		 * AccessPoint control interface. For MLO APs, hostapd applies the
++		 * setting to the selected link, equivalent to hostapd_cli -i <mld>
++		 * -l <link_id> set dfs_chan_recovery <0|1>.
++		 */
++		%persistent bool DfsChanRecoveryEnable {
++			default false;
++		}
++
+ 		/**
+ 		 * Disable IEEE 802.11be (Wi-Fi 7 / EHT) for this VAP.
+ 		 * When set to true, removes this VAP from its MLD group by setting
+diff --git a/src/ChannelManagement/wld_chanmgt.c b/src/ChannelManagement/wld_chanmgt.c
+index 8c19829..c87710b 100644
+--- a/src/ChannelManagement/wld_chanmgt.c
++++ b/src/ChannelManagement/wld_chanmgt.c
+@@ -511,6 +511,16 @@ static swl_rc_ne s_checkTargetChanspec(T_Radio* pR, swl_chanspec_t chanspec, wld
+     }
+ 
+     if((reason == CHAN_REASON_EP_MOVE) && !swl_typeChanspec_equals(pR->targetChanspec.chanspec, chanspec)) {
++        T_AccessPoint* pAP = NULL;
++        wld_rad_forEachAp(pAP, pR) {
++            if((pAP->pBus != NULL) && amxd_object_get_bool(pAP->pBus, "DfsChanRecoveryEnable", NULL)) {
++                SAH_TRACEZ_WARNING(ME, "%s: DFS chan recovery enabled, skip EP target sync %s -> %s",
++                                   pR->Name,
++                                   swl_typeChanspecExt_toBuf32(pR->targetChanspec.chanspec).buf,
++                                   swl_typeChanspecExt_toBuf32(chanspec).buf);
++                return SWL_RC_OK;
++            }
++        }
+         return wld_chanmgt_setTargetChanspec(pR, chanspec, true, reason, "force EP chanspec");
+     }
+ 
+diff --git a/src/Plugin/wifiGen_eventHandlers.c b/src/Plugin/wifiGen_eventHandlers.c
+index 65033bf..55b714a 100644
+--- a/src/Plugin/wifiGen_eventHandlers.c
++++ b/src/Plugin/wifiGen_eventHandlers.c
+@@ -496,6 +496,16 @@ static void s_markChSpecAvailable(T_Radio* pRad, swl_chanspec_t chSpec) {
+     }
+ }
+ 
++static bool s_hasDfsChanRecoveryEnabled(T_Radio* pRad) {
++    T_AccessPoint* pAP = NULL;
++    wld_rad_forEachAp(pAP, pRad) {
++        if((pAP->pBus != NULL) && amxd_object_get_bool(pAP->pBus, "DfsChanRecoveryEnable", NULL)) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ static void s_saveChanChanged(T_Radio* pRad, swl_chanspec_t* pChanSpec, wld_channelChangeReason_e reason) {
+     ASSERTS_NOT_NULL(pRad, , ME, "NULL");
+     ASSERTS_NOT_NULL(pChanSpec, , ME, "NULL");
+@@ -515,12 +525,20 @@ static void s_saveChanChanged(T_Radio* pRad, swl_chanspec_t* pChanSpec, wld_chan
+                                pRad->Name, swl_typeChanspecExt_toBuf32Ref(pChanSpec).buf,
+                                swl_typeChanspecExt_toBuf32(pRad->targetChanspec.chanspec).buf,
+                                g_wld_channelChangeReason_str[reason]);
+-            if(swl_typeChanspec_equals(pRad->currentChanspec.chanspec, *pChanSpec)) {
++            if(s_hasDfsChanRecoveryEnabled(pRad)) {
++                SAH_TRACEZ_WARNING(ME, "%s: DFS chan recovery enabled, preserving target chanspec %s while current moves to %s",
++                                   pRad->Name,
++                                   swl_typeChanspecExt_toBuf32(pRad->targetChanspec.chanspec).buf,
++                                   swl_typeChanspecExt_toBuf32Ref(pChanSpec).buf);
++                reason = CHAN_REASON_EP_MOVE;
++            } else if(swl_typeChanspec_equals(pRad->currentChanspec.chanspec, *pChanSpec)) {
+                 // reset saved CurrChannel to force considering chanspec read from driver
+                 pRad->currentChanspec.chanspec.channel = 0;
+             }
+ 
+-            if(wld_channel_is_radar_detected(pRad->currentChanspec.chanspec)) {
++            if(reason == CHAN_REASON_EP_MOVE) {
++                /* Current-only update. wld_chanmgt keeps the recovery target intact. */
++            } else if(wld_channel_is_radar_detected(pRad->currentChanspec.chanspec)) {
+                 reason = CHAN_REASON_DFS;
+             } else if(wld_rad_hasRunningEndpoint(pRad)) {
+                 reason = CHAN_REASON_EP_MOVE;
+@@ -664,9 +682,7 @@ static void s_chanSwitchStartedCb(void* userData, char* ifName _UNUSED, swl_chan
+         if(wld_secDmn_isEnabled(pRad->hostapd)) {
+             SAH_TRACEZ_WARNING(ME, "%s: DCS-triggered CSA (no EP): issuing CHAN_SWITCH to co-radio VAPs (ch=%d bw=%s)",
+                                pRad->Name, chanSpec->channel, swl_bandwidth_str[chanSpec->bandwidth]);
+-            pRad->targetChanspec.chanspec = *chanSpec;
+-            pRad->targetChanspec.reason = CHAN_REASON_EP_MOVE;
+-            wld_rad_hostapd_switchChannel(pRad);
++            wld_rad_hostapd_switchChannelExt(pRad, chanSpec);
+             return;
+         }
+         /*
+@@ -700,9 +716,7 @@ static void s_chanSwitchStartedCb(void* userData, char* ifName _UNUSED, swl_chan
+                                chanSpec->channel, swl_bandwidth_str[chanSpec->bandwidth],
+                                pFhRad->Name);
+             if(wld_secDmn_isEnabled(pFhRad->hostapd)) {
+-                pFhRad->targetChanspec.chanspec = *chanSpec;
+-                pFhRad->targetChanspec.reason = CHAN_REASON_EP_MOVE;
+-                wld_rad_hostapd_switchChannel(pFhRad);
++                wld_rad_hostapd_switchChannelExt(pFhRad, chanSpec);
+             } else {
+                 SAH_TRACEZ_WARNING(ME, "%s: hostapd not active on FH radio %s, cannot pre-switch FH VAPs",
+                                    pRad->Name, pFhRad->Name);
+@@ -735,9 +749,7 @@ static void s_chanSwitchStartedCb(void* userData, char* ifName _UNUSED, swl_chan
+         SAH_TRACEZ_WARNING(ME, "%s: BH EP + FH VAP on same radio (ch=%d bw=%s punct=0x%x): issuing CHAN_SWITCH",
+                            pRad->Name, chanSpec->channel,
+                            swl_bandwidth_str[chanSpec->bandwidth], chanSpec->punctBitmap);
+-        pRad->targetChanspec.chanspec = *chanSpec;
+-        pRad->targetChanspec.reason = CHAN_REASON_EP_MOVE;
+-        wld_rad_hostapd_switchChannel(pRad);
++        wld_rad_hostapd_switchChannelExt(pRad, chanSpec);
+         return;
+     }
+ 
+diff --git a/src/nl80211/wld_hostapd_cfgFile.c b/src/nl80211/wld_hostapd_cfgFile.c
+index fe70feb..645d5c5 100644
+--- a/src/nl80211/wld_hostapd_cfgFile.c
++++ b/src/nl80211/wld_hostapd_cfgFile.c
+@@ -2500,6 +2500,10 @@ void wld_hostapd_cfgFile_setVapConfig(T_AccessPoint* pAP, swl_mapChar_t* vapConf
+         swl_mapCharFmt_addValInt32(vapConfigMap, "disassoc_low_ack", 1);
+     }
+ 
++    if(pAP->pBus && amxd_object_get_bool(pAP->pBus, "DfsChanRecoveryEnable", NULL)) {
++        swl_mapCharFmt_addValInt32(vapConfigMap, "dfs_chan_recovery", 1);
++    }
++
+     // rnr standard config
+     bool isIEEE80211k = pAP->IEEE80211kEnable && pAP->pRadio->IEEE80211kSupported;
+     bool rnrCfgStd = isIEEE80211k && (wld_ap_getDiscoveryMethod(pAP) == M_AP_DM_RNR);
+diff --git a/src/nl80211/wld_hostapd_cfgManager.c b/src/nl80211/wld_hostapd_cfgManager.c
+index 76d1939..27fc971 100644
+--- a/src/nl80211/wld_hostapd_cfgManager.c
++++ b/src/nl80211/wld_hostapd_cfgManager.c
+@@ -219,7 +219,7 @@ bool wld_hostapd_createBssConfig(wld_hostapd_bssConfig_t** ppbssConfig, swl_mapC
+         "he_bss_color", "he_bss_color_partial", "he_spr_sr_control",
+         "eht_oper_chwidth", "eht_oper_centr_freq_seg0_idx",
+         "eht_su_beamformer", "eht_su_beamformee", "eht_mu_beamformer",
+-        "op_class", "noscan", "ht_coex", "preamble",
++        "op_class", "noscan", "ht_coex", "preamble", "bgcac_en",
+         "he_6ghz_reg_pwr_type",
+     };
+ 
+diff --git a/src/nl80211/wld_rad_hostapd_api.c b/src/nl80211/wld_rad_hostapd_api.c
+index 032849b..0fbca89 100644
+--- a/src/nl80211/wld_rad_hostapd_api.c
++++ b/src/nl80211/wld_rad_hostapd_api.c
+@@ -179,11 +179,12 @@ static swl_rc_ne s_calculateSecChannelOffset(swl_bandwidth_e bandwidth, uint32_t
+  * @return - SWL_RC_OK when the command is sent successfully
+  *         - Otherwise SWL_RC_ERROR or SWL_RC_INVALID_PARAM
+  */
+-swl_rc_ne wld_rad_hostapd_switchChannel(T_Radio* pR) {
++swl_rc_ne wld_rad_hostapd_switchChannelExt(T_Radio* pR, const swl_chanspec_t* pChanspec) {
+     T_AccessPoint* primaryVap = wld_rad_hostapd_getCfgMainVap(pR);
+     ASSERT_NOT_NULL(primaryVap, SWL_RC_INVALID_PARAM, ME, "NULL");
++    ASSERT_NOT_NULL(pChanspec, SWL_RC_INVALID_PARAM, ME, "NULL");
+ 
+-    swl_chanspec_t chanspec = pR->targetChanspec.chanspec;
++    swl_chanspec_t chanspec = *pChanspec;
+ 
+     uint32_t freq;
+     uint32_t center_freq;
+@@ -301,6 +302,11 @@ swl_rc_ne wld_rad_hostapd_updateNpcaConfig(T_Radio* pR) {
+     return SWL_RC_ERROR;
+ }
+ 
++swl_rc_ne wld_rad_hostapd_switchChannel(T_Radio* pR) {
++    ASSERT_NOT_NULL(pR, SWL_RC_INVALID_PARAM, ME, "NULL");
++    return wld_rad_hostapd_switchChannelExt(pR, &pR->targetChanspec.chanspec);
++}
++
+ /**
+  * @brief reload hostapd from memory
+  *
+diff --git a/src/wld_accesspoint.c b/src/wld_accesspoint.c
+index 851104b..894b921 100644
+--- a/src/wld_accesspoint.c
++++ b/src/wld_accesspoint.c
+@@ -872,6 +872,33 @@ static void s_setApCommonParam_pwf(void* priv _UNUSED, amxd_object_t* object, am
+     SAH_TRACEZ_OUT(ME);
+ }
+ 
++static void s_setDfsChanRecoveryEnable_pwf(void* priv _UNUSED, amxd_object_t* object,
++                                           amxd_param_t* param _UNUSED,
++                                           const amxc_var_t* const newValue) {
++    SAH_TRACEZ_IN(ME);
++
++    T_AccessPoint* pAP = wld_ap_fromObj(object);
++    ASSERT_NOT_NULL(pAP, , ME, "INVALID");
++    ASSERT_NOT_NULL(pAP->pRadio, , ME, "%s: no radio", pAP->alias);
++
++    bool enable = amxc_var_dyncast(bool, newValue);
++    SAH_TRACEZ_INFO(ME, "%s: DfsChanRecoveryEnable=%d", pAP->alias, enable);
++
++    wld_hostapd_cfgFile_createExt(pAP->pRadio);
++
++    if(pAP->wpaCtrlInterface && wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface)) {
++        const char* value = enable ? "1" : "0";
++        if(!wld_ap_hostapd_setParamValue(pAP, "dfs_chan_recovery", value, "DfsChanRecoveryEnable")) {
++            SAH_TRACEZ_ERROR(ME, "%s: SET dfs_chan_recovery %s failed", pAP->alias, value);
++        }
++    } else {
++        SAH_TRACEZ_INFO(ME, "%s: DfsChanRecoveryEnable: AP control interface not ready, config file updated only",
++                        pAP->alias);
++    }
++
++    SAH_TRACEZ_OUT(ME);
++}
++
+ 
+ static const char* s_getModeEnabledStr(const T_AccessPoint* pAP) {
+     if(pAP->secModeEnabled == SWL_SECURITY_APMODE_WPA3_P_CM) {
+@@ -4422,6 +4449,7 @@ SWLA_DM_HDLRS(sApDmHdlrs,
+                   SWLA_DM_PARAM_HDLR("IEEE80211kEnabled", s_set80211kEnabled_pwf),
+                   SWLA_DM_PARAM_HDLR("WDSEnable", s_setWDSEnable_pwf),
+                   SWLA_DM_PARAM_HDLR("MBOEnable", s_setMBOEnable_pwf),
++                  SWLA_DM_PARAM_HDLR("DfsChanRecoveryEnable", s_setDfsChanRecoveryEnable_pwf),
+                   SWLA_DM_PARAM_HDLR("LegacyMode", s_setLegacyMode_pwf),
+                   SWLA_DM_PARAM_HDLR("Disable11be", s_setDisable11be_pwf),
+                   SWLA_DM_PARAM_HDLR("Disable11ax", s_setDisable11ax_pwf),
