@@ -1,0 +1,100 @@
+From: Kartheek E <karte@qti.qualcomm.com>
+Date: Mon, 16 Nov 2026 00:00:00 +0530
+Subject: [PATCH] pwhm: fix NaStaMonitor SignalStrength/debugfs path on ath12k
+
+- s_getAth12kHwDir() guessed the ath12k_hwN debugfs directory purely
+- wifiGen_rad_updateMonStats() then re-negated an already-negative
+
+Signed-off-by: Kartheek E <karte@qti.qualcomm.com>
+---
+--- a/src/Plugin/wifiGen_rad.c	2026-11-17 15:15:28.368567588 +0530
++++ b/src/Plugin/wifiGen_rad.c	2026-11-17 15:20:28.879364599 +0530
+@@ -1416,15 +1416,17 @@
+ 
+ #define ATH12K_DEBUGFS_BASE "/sys/kernel/debug/ieee80211"
+ 
+-static const char* s_getAth12kHwDir(swl_freqBandExt_e band) {
+-    switch(band) {
+-    case SWL_FREQ_BAND_EXT_6GHZ:   return "ath12k_hw0";
+-    case SWL_FREQ_BAND_EXT_5GHZ:   return "ath12k_hw1";
+-    case SWL_FREQ_BAND_EXT_2_4GHZ: return "ath12k_hw2";
+-    default:
+-        SAH_TRACEZ_WARNING(ME, "Unknown band %d, defaulting to ath12k_hw1", band);
+-        return "ath12k_hw1";
+-    }
++/*
++ * The ath12k_hwN debugfs dir index is the driver's own per-radio index on
++ * this wiphy, which depends on HW/PCI probe order - NOT on frequency band.
++ * Use the live NL80211-reported radio index (wld_rad_nl80211_getRadioIdx)
++ * rather than a band->index guess, which is not guaranteed across boards.
++ */
++static void s_getAth12kHwDir(T_Radio* pRad, char* buf, size_t bufSize) {
++    uint32_t radioIdx = wld_rad_nl80211_getRadioIdx(pRad);
++    snprintf(buf, bufSize, "ath12k_hw%u", radioIdx);
++    SAH_TRACEZ_INFO(ME, "NaStaMonitor: Radio=%s resolved wiphy=%s resolved phy=%s resolved ath12k hw=%s",
++                    pRad->Name, pRad->wiphyName, pRad->wiphyName, buf);
+ }
+ 
+ swl_rc_ne wifiGen_rad_setupStaMon(T_Radio* pRad, bool enable) {
+@@ -1445,10 +1447,13 @@
+ }
+ 
+ static swl_rc_ne s_writeNeighborPeer(T_Radio* pRad, const char* cmd, const unsigned char* mac) {
++    char hwDir[16];
++    s_getAth12kHwDir(pRad, hwDir, sizeof(hwDir));
+     char path[256];
+     snprintf(path, sizeof(path), "%s/%s/%s/neighbor_peer",
+-             ATH12K_DEBUGFS_BASE, pRad->wiphyName,
+-             s_getAth12kHwDir(pRad->operatingFrequencyBand));
++             ATH12K_DEBUGFS_BASE, pRad->wiphyName, hwDir);
++    SAH_TRACEZ_INFO(ME, "NaStaMonitor: %s: neighbor peer MAC=" MAC_PRINT_FMT " path=%s",
++                    pRad->Name, MAC_PRINT_ARG(mac), path);
+ 
+     FILE* f = fopen(path, "w");
+     if(!f) {
+@@ -1478,6 +1483,9 @@
+ swl_rc_ne wifiGen_rad_updateMonStats(T_Radio* pRad) {
+     ASSERT_NOT_NULL(pRad, SWL_RC_INVALID_PARAM, ME, "NULL");
+ 
++    char hwDir[16];
++    s_getAth12kHwDir(pRad, hwDir, sizeof(hwDir));
++
+     amxc_llist_for_each(it, &pRad->naStations) {
+         wld_nasta_t* pMD = amxc_llist_it_get_data(it, wld_nasta_t, it);
+         if(!pMD) {
+@@ -1486,13 +1494,13 @@
+ 
+         char path[256];
+         snprintf(path, sizeof(path), "%s/%s/%s/nrp_rssi/" MAC_PRINT_FMT,
+-                 ATH12K_DEBUGFS_BASE, pRad->wiphyName,
+-                 s_getAth12kHwDir(pRad->operatingFrequencyBand),
++                 ATH12K_DEBUGFS_BASE, pRad->wiphyName, hwDir,
+                  MAC_PRINT_ARG(pMD->MACAddress));
++        SAH_TRACEZ_INFO(ME, "NaStaMonitor: %s: RSSI path=%s", pRad->Name, path);
+ 
+         FILE* f = fopen(path, "r");
+         if(!f) {
+-            SAH_TRACEZ_WARNING(ME, "%s: failed to open %s", pRad->Name, path);
++            SAH_TRACEZ_WARNING(ME, "NaStaMonitor: %s: failed to open %s (RSSI temporarily unavailable)", pRad->Name, path);
+             continue;
+         }
+ 
+@@ -1510,16 +1518,16 @@
+         fclose(f);
+ 
+         if(parsed >= 2) {
+-            pMD->SignalStrength = -rssi;
++            pMD->SignalStrength = rssi;
+             pMD->TimeStamp = swl_timespec_getMonoVal().tv_sec;
+             char macStr[18];
+             snprintf(macStr, sizeof(macStr), MAC_PRINT_FMT, MAC_PRINT_ARG(pMD->MACAddress));
+             SAH_TRACEZ_INFO(ME, "%s: %s rssi=%d SignalStrength=%d",
+                             pRad->Name, macStr, rssi, pMD->SignalStrength);
+         } else {
+             char macStr[18];
+             snprintf(macStr, sizeof(macStr), MAC_PRINT_FMT, MAC_PRINT_ARG(pMD->MACAddress));
+-            SAH_TRACEZ_WARNING(ME, "%s: failed to parse nrp_rssi for %s", pRad->Name, macStr);
++            SAH_TRACEZ_WARNING(ME, "NaStaMonitor: %s: failed to parse nrp_rssi for %s", pRad->Name, macStr);
+         }
+     }
+     return SWL_RC_OK;
