@@ -1,0 +1,85 @@
+From: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
+Date: Mon, 17 Nov 2026 00:00:00 +0530
+Subject: [PATCH] pwhm: fix FH/BH oscillation after radio toggle disconnects all BH links
+
+Signed-off-by: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
+---
+ src/Plugin/wifiGen_eventHandlers.c | 46 ++++++++++++++++++++++++------
+ 1 file changed, 38 insertions(+), 8 deletions(-)
+
+--- a/src/Plugin/wifiGen_eventHandlers.c
++++ b/src/Plugin/wifiGen_eventHandlers.c
+@@ -2657,33 +2657,47 @@
+             }
+         }
+         if(!anyNgConnected) {
+-            chanmgt_rad_state radState = CM_RAD_UNKNOWN;
+-            if(wifiGen_hapd_isAlive(pRad) &&
+-               (wifiGen_hapd_getRadState(pRad, &radState) == SWL_RC_OK) &&
+-               (radState != CM_RAD_DOWN) && (radState != CM_RAD_UNKNOWN)) {
+-                SAH_TRACEZ_WARNING(ME, "%s: pre-disabling own FH on scan start to free channel for MLD link add",
++            /* Skip pre-disable on reconnect scans.  nrAssociations is
++             * incremented on every successful EPCS_CONNECTED transition
++             * and is never reset on disconnect, so a non-zero value means
++             * this EP has been connected before and is now reconnecting.
++             * The pre-disable is only needed for the initial MLD
++             * link-discovery scan (nrAssociations == 0).  Applying it
++             * during reconnect causes an infinite FH/BH oscillation when
++             * a radio toggle simultaneously disconnects all BH links and
++             * the anyNgConnected guard above cannot fire. */
++            if(pEP->assocStats.nrAssociations > 0) {
++                SAH_TRACEZ_WARNING(ME, "%s: skip FH pre-disable (reconnect scan, EP has prior connections)",
+                                    pEP->Name);
+-                wld_rad_hostapd_disable(pRad);
+-                wld_rad_resetApMldLinks(pRad);
+-            }
+-            if(pSSID && pSSID->pMldLink) {
+-                wld_for_eachNeighMldLink_safe(pNgLink, pSSID->pMldLink) {
+-                    T_SSID* pNgSSID = wld_mld_getLinkSsid(pNgLink);
+-                    if(!pNgSSID || (pNgSSID == pSSID)) {
+-                        continue;
+-                    }
+-                    T_Radio* pNgRad = pNgSSID->RADIO_PARENT;
+-                    if(!pNgRad || (pNgRad == pRad)) {
+-                        continue;
+-                    }
+-                    chanmgt_rad_state ngRadState = CM_RAD_UNKNOWN;
+-                    if(wifiGen_hapd_isAlive(pNgRad) &&
+-                       (wifiGen_hapd_getRadState(pNgRad, &ngRadState) == SWL_RC_OK) &&
+-                       (ngRadState != CM_RAD_DOWN) && (ngRadState != CM_RAD_UNKNOWN)) {
+-                        SAH_TRACEZ_WARNING(ME, "%s: pre-disabling MLO neighbour FH %s on scan start",
+-                                           pEP->Name, pNgRad->Name);
+-                        wld_rad_hostapd_disable(pNgRad);
+-                        wld_rad_resetApMldLinks(pNgRad);
++            } else {
++                chanmgt_rad_state radState = CM_RAD_UNKNOWN;
++                if(wifiGen_hapd_isAlive(pRad) &&
++                   (wifiGen_hapd_getRadState(pRad, &radState) == SWL_RC_OK) &&
++                   (radState != CM_RAD_DOWN) && (radState != CM_RAD_UNKNOWN)) {
++                    SAH_TRACEZ_WARNING(ME, "%s: pre-disabling own FH on scan start to free channel for MLD link add",
++                                       pEP->Name);
++                    wld_rad_hostapd_disable(pRad);
++                    wld_rad_resetApMldLinks(pRad);
++                }
++                if(pSSID && pSSID->pMldLink) {
++                    wld_for_eachNeighMldLink_safe(pNgLink, pSSID->pMldLink) {
++                        T_SSID* pNgSSID = wld_mld_getLinkSsid(pNgLink);
++                        if(!pNgSSID || (pNgSSID == pSSID)) {
++                            continue;
++                        }
++                        T_Radio* pNgRad = pNgSSID->RADIO_PARENT;
++                        if(!pNgRad || (pNgRad == pRad)) {
++                            continue;
++                        }
++                        chanmgt_rad_state ngRadState = CM_RAD_UNKNOWN;
++                        if(wifiGen_hapd_isAlive(pNgRad) &&
++                           (wifiGen_hapd_getRadState(pNgRad, &ngRadState) == SWL_RC_OK) &&
++                           (ngRadState != CM_RAD_DOWN) && (ngRadState != CM_RAD_UNKNOWN)) {
++                            SAH_TRACEZ_WARNING(ME, "%s: pre-disabling MLO neighbour FH %s on scan start",
++                                               pEP->Name, pNgRad->Name);
++                            wld_rad_hostapd_disable(pNgRad);
++                            wld_rad_resetApMldLinks(pNgRad);
++                        }
+                     }
+                 }
+             }
