@@ -308,28 +308,28 @@ index 3f54d37..d4efd0d 100644
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data0_cwmax", 7);
 +        swl_mapChar_add(vapConfigMap, "tx_queue_data0_burst", "1.5");
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data0_acm", 0);
-+        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data0_noack", 0);
++
 +
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data1_aifs", 1);
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data1_cwmin", 7);
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data1_cwmax", 15);
 +        swl_mapChar_add(vapConfigMap, "tx_queue_data1_burst", "3.0");
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data1_acm", 0);
-+        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data1_noack", 0);
++
 +
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data2_aifs", 3);
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data2_cwmin", 15);
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data2_cwmax", 63);
 +        swl_mapChar_add(vapConfigMap, "tx_queue_data2_burst", "2.0");
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data2_acm", 0);
-+        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data2_noack", 0);
++
 +
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data3_aifs", 7);
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data3_cwmin", 15);
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data3_cwmax", 1023);
 +        swl_mapChar_add(vapConfigMap, "tx_queue_data3_burst", "0");
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data3_acm", 0);
-+        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data3_noack", 0);
++
 +
 +        /* SCS/MSCS and group management cipher */
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "enable_scs", 1);
@@ -378,28 +378,28 @@ index 3f54d37..d4efd0d 100644
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data0_cwmax", 7);
 +        swl_mapChar_add(vapConfigMap, "tx_queue_data0_burst", "1.5");
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data0_acm", 0);
-+        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data0_noack", 0);
++
 +
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data1_aifs", 1);
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data1_cwmin", 7);
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data1_cwmax", 15);
 +        swl_mapChar_add(vapConfigMap, "tx_queue_data1_burst", "3.0");
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data1_acm", 0);
-+        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data1_noack", 0);
++
 +
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data2_aifs", 3);
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data2_cwmin", 15);
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data2_cwmax", 63);
 +        swl_mapChar_add(vapConfigMap, "tx_queue_data2_burst", "2.0");
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data2_acm", 0);
-+        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data2_noack", 0);
++
 +
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data3_aifs", 7);
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data3_cwmin", 15);
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data3_cwmax", 1023);
 +        swl_mapChar_add(vapConfigMap, "tx_queue_data3_burst", "0");
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data3_acm", 0);
-+        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data3_noack", 0);
++
 +
 +        /* SCS/MSCS and group management cipher */
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "enable_scs", 1);
@@ -448,28 +448,28 @@ index 3f54d37..d4efd0d 100644
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data0_cwmax", 7);
 +        swl_mapChar_add(vapConfigMap, "tx_queue_data0_burst", "1.5");
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data0_acm", 0);
-+        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data0_noack", 0);
++
 +
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data1_aifs", 1);
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data1_cwmin", 7);
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data1_cwmax", 15);
 +        swl_mapChar_add(vapConfigMap, "tx_queue_data1_burst", "3.0");
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data1_acm", 0);
-+        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data1_noack", 0);
++
 +
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data2_aifs", 3);
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data2_cwmin", 15);
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data2_cwmax", 63);
 +        swl_mapChar_add(vapConfigMap, "tx_queue_data2_burst", "0");
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data2_acm", 0);
-+        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data2_noack", 0);
++
 +
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data3_aifs", 7);
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data3_cwmin", 15);
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data3_cwmax", 1023);
 +        swl_mapChar_add(vapConfigMap, "tx_queue_data3_burst", "0");
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data3_acm", 0);
-+        swl_mapCharFmt_addValInt32(vapConfigMap, "tx_queue_data3_noack", 0);
++
 +
 +        /* FILS Discovery for 6GHz passive scan support (802.11ax mandatory) */
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "fils_discovery_max_interval", 20);
