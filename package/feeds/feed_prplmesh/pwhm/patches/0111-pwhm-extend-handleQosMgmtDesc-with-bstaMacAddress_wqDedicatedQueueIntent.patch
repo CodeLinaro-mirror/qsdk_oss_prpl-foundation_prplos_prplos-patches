@@ -1,0 +1,214 @@
+From: Kartheek E <karte@qti.qualcomm.com>
+Date: Tue, 17 Nov 2026 00:00:00 +0530
+Subject: [PATCH] pwhm: extend handleQosMgmtDesc with bstaMacAddress and
+ DedicatedQueueIntent
+
+handleQosMgmtDesc() always hardcoded the AP's own BSSID and a
+dedicated_queue value of 1 when building the hostapd SCS_CONFIGURE
+command, with no way for a caller to override either.
+
+Add two optional input args to the handleQosMgmtDesc DM method:
+ - bstaMacAddress: AP-side MAC to use in SCS_CONFIGURE, defaults to
+   this AP's own BSSID when omitted.
+ - DedicatedQueueIntent: hostapd dedicated_queue intent (bool),
+   defaults to true when omitted.
+
+Both values are resolved once in _handleQosMgmtDesc() and threaded
+through s_addQosMgmtDescriptor()/s_removeQosMgmtDescriptor(), the
+mfn_wvap_set_qosmgmt_descriptor vtable call, and
+wifiGen_vap_setQosMgmtDescriptor(), which now builds the
+SCS_CONFIGURE command from the caller-resolved values instead of
+deriving/hardcoding them locally.
+
+Behavior is unchanged when the new args are omitted: the generated
+SCS_CONFIGURE command is identical to before.
+
+Signed-off-by: Kartheek E <karte@qti.qualcomm.com>
+---
+diff --git a/odl/wld_accesspoint.odl b/odl/wld_accesspoint.odl
+--- a/odl/wld_accesspoint.odl
++++ b/odl/wld_accesspoint.odl
+@@ -654,11 +654,15 @@
+ 			 * @param qmid: QOS management id
+ 			 * @param MACAddress: BSTA/associated STA MAC address used as bsta_mac in SCS_CONFIGURE
+ 			 * @param Descriptor: SCS/MSCS descriptor (hex string)
++			 * @param bstaMacAddress: optional bSTA MAC address to use as the AP-side MAC in SCS_CONFIGURE. Defaults to this AP's own BSSID when omitted.
++			 * @param DedicatedQueueIntent: optional hostapd dedicated_queue intent (bool). Defaults to true when omitted.
+ 			 */
+ 			void handleQosMgmtDesc(
+ 				%in %mandatory uint16 qmid,
+ 				%in %mandatory string MACAddress,
+-				%in %mandatory string Descriptor);
++				%in %mandatory string Descriptor,
++				%in string bstaMacAddress,
++				%in bool DedicatedQueueIntent);
+ 
+ 			/**
+ 			 * Retrieve SCS context from hostapd for a station.
+diff --git a/include/wld/wld.h b/include/wld/wld.h
+--- a/include/wld/wld.h
++++ b/include/wld/wld.h
+@@ -2821,7 +2821,7 @@
+      * @param client_mac BSTA/associated STA MAC address used as the first SCS_CONFIGURE argument.
+      * @return swl_rc_ne Status code indicating success or failure of the operation.
+      */
+-    swl_rc_ne (* mfn_wvap_set_qosmgmt_descriptor)(T_AccessPoint* pAP, uint32_t qmid, const char* descriptor, swl_macBin_t client_mac);
++    swl_rc_ne (* mfn_wvap_set_qosmgmt_descriptor)(T_AccessPoint* pAP, uint32_t qmid, const char* descriptor, swl_macBin_t client_mac, swl_macBin_t bstaMac, bool dedicatedQueueIntent);
+ 
+     PFN_WVAP_VAP_UPDATE_ADL mfn_wvap_update_rssi_stats;                                   /**< Update rssi of associated devices */
+     /** Update the stats counters of requested accesspoint BSS */
+diff --git a/src/wld_functionTable.c b/src/wld_functionTable.c
+--- a/src/wld_functionTable.c
++++ b/src/wld_functionTable.c
+@@ -729,7 +729,7 @@
+     return SWL_RC_OK;
+ }
+ 
+-static swl_rc_ne TRAP_mfn_wvap_set_qosmgmt_descriptor(T_AccessPoint* pAP _UNUSED, uint32_t qmid _UNUSED, const char* descriptor _UNUSED, swl_macBin_t client_mac _UNUSED) {
++static swl_rc_ne TRAP_mfn_wvap_set_qosmgmt_descriptor(T_AccessPoint* pAP _UNUSED, uint32_t qmid _UNUSED, const char* descriptor _UNUSED, swl_macBin_t client_mac _UNUSED, swl_macBin_t bstaMac _UNUSED, bool dedicatedQueueIntent _UNUSED) {
+     return SWL_RC_NOT_IMPLEMENTED;
+ }
+ static swl_rc_ne TRAP_mfn_wendpoint_updateConfigMaps(T_EndPoint* pEP _UNUSED, wld_wpaSupp_config_t* configMap _UNUSED) {
+diff --git a/include_priv/Plugin/wifiGen_vap.h b/include_priv/Plugin/wifiGen_vap.h
+--- a/include_priv/Plugin/wifiGen_vap.h
++++ b/include_priv/Plugin/wifiGen_vap.h
+@@ -116,5 +116,5 @@
+ swl_rc_ne wifiGen_vap_enabVendorIe(T_AccessPoint* pAP, int enable);
+ int wifiGen_vap_enableScs(T_AccessPoint* pAP, int enable);
+ int wifiGen_vap_enableMscs(T_AccessPoint* pAP, int enable);
+-swl_rc_ne wifiGen_vap_setQosMgmtDescriptor(T_AccessPoint* pAP, uint32_t qmid, const char* descriptor, swl_macBin_t clientMac);
++swl_rc_ne wifiGen_vap_setQosMgmtDescriptor(T_AccessPoint* pAP, uint32_t qmid, const char* descriptor, swl_macBin_t clientMac, swl_macBin_t bstaMac, bool dedicatedQueueIntent);
+ #endif /* INCLUDE_PRIV_PLUGIN_WIFIGEN_VAP_H_ */
+diff --git a/src/Plugin/wifiGen_vap.c b/src/Plugin/wifiGen_vap.c
+--- a/src/Plugin/wifiGen_vap.c
++++ b/src/Plugin/wifiGen_vap.c
+@@ -918,18 +918,17 @@
+     return swl_rc_isOk(rc) ? SWL_RC_OK : SWL_RC_ERROR;
+ }
+ 
+-swl_rc_ne wifiGen_vap_setQosMgmtDescriptor(T_AccessPoint* pAP, uint32_t qmid, const char* descriptor, swl_macBin_t clientMac) {
++swl_rc_ne wifiGen_vap_setQosMgmtDescriptor(T_AccessPoint* pAP, uint32_t qmid, const char* descriptor, swl_macBin_t clientMac, swl_macBin_t bstaMac, bool dedicatedQueueIntent) {
+     ASSERT_NOT_NULL(pAP, SWL_RC_INVALID_PARAM, ME, "NULL");
+     ASSERTS_STR(descriptor, SWL_RC_INVALID_PARAM, ME, "empty descriptor");
+-    ASSERT_NOT_NULL(pAP->pSSID, SWL_RC_INVALID_STATE, ME, "%s: no SSID", pAP->alias);
+     ASSERT_NOT_NULL(pAP->wpaCtrlInterface, SWL_RC_INVALID_STATE, ME, "%s: no hostapd ctrl iface", pAP->alias);
+ 
+     swl_macChar_t staMacChar;
+-    swl_macChar_t apBssidChar;
++    swl_macChar_t bstaMacChar;
+     swl_mac_binToChar(&staMacChar, &clientMac);
+-    swl_mac_binToChar(&apBssidChar, (swl_macBin_t*) pAP->pSSID->BSSID);
++    swl_mac_binToChar(&bstaMacChar, &bstaMac);
+     return wld_wpaCtrl_sendCmdFmtCheckResponse(pAP->wpaCtrlInterface, "OK",
+-                                               "SCS_CONFIGURE %s %s %u %s 1",
+-                                               staMacChar.cMac, apBssidChar.cMac,
+-                                               qmid, descriptor);
++                                               "SCS_CONFIGURE %s %s %u %s %u",
++                                               staMacChar.cMac, bstaMacChar.cMac,
++                                               qmid, descriptor, dedicatedQueueIntent);
+ }
+diff --git a/src/ApMgt/wld_ap_qosmgmt.c b/src/ApMgt/wld_ap_qosmgmt.c
+--- a/src/ApMgt/wld_ap_qosmgmt.c
++++ b/src/ApMgt/wld_ap_qosmgmt.c
+@@ -344,12 +344,14 @@
+  * @param[in] qmid QoS Management Identifier (0-255), must be unique per client
+  * @param[in] client_mac Client MAC address string (format: xx:xx:xx:xx:xx:xx)
+  * @param[in] descriptor Hex string containing the IEEE 802.11 QoS descriptor
++ * @param[in] bstaMac AP-side MAC used as bsta_mac in SCS_CONFIGURE
++ * @param[in] dedicatedQueueIntent hostapd dedicated_queue intent (bool)
+  *
+  * @return amxd_status_t Status code:
+  *         - amxd_status_ok: Successfully added descriptor
+  *         - amxd_status_unknown_error: Duplicate entry, driver error, or data model error
+  */
+-static amxd_status_t s_addQosMgmtDescriptor(T_AccessPoint* pAP, size_t qmid, const char* client_mac, const char* descriptor) {
++static amxd_status_t s_addQosMgmtDescriptor(T_AccessPoint* pAP, size_t qmid, const char* client_mac, const char* descriptor, swl_macBin_t bstaMac, bool dedicatedQueueIntent) {
+     ASSERT_NOT_NULL(pAP, amxd_status_unknown_error, ME, "NULL");
+     ASSERT_NOT_NULL(client_mac, amxd_status_unknown_error, ME, "NULL");
+     ASSERT_NOT_NULL(descriptor, amxd_status_unknown_error, ME, "NULL");
+@@ -385,7 +387,7 @@
+         return amxd_status_unknown_error;
+     }
+ 
+-    swl_rc_ne ret = pAP->pFA->mfn_wvap_set_qosmgmt_descriptor(pAP, qmid, descriptor, macBin);
++    swl_rc_ne ret = pAP->pFA->mfn_wvap_set_qosmgmt_descriptor(pAP, qmid, descriptor, macBin, bstaMac, dedicatedQueueIntent);
+     if(ret != SWL_RC_OK) {
+         SAH_TRACEZ_ERROR(ME, "Failed to set QoS management descriptor: %d", ret);
+         return amxd_status_unknown_error;
+@@ -429,12 +431,14 @@
+  * @param[in] qmid QoS Management Identifier (0-255) of the descriptor to remove
+  * @param[in] client_mac Client MAC address string (format: xx:xx:xx:xx:xx:xx)
+  * @param[in] descriptor Hex string of the descriptor being removed (for driver notification)
++ * @param[in] bstaMac AP-side MAC used as bsta_mac in SCS_CONFIGURE
++ * @param[in] dedicatedQueueIntent hostapd dedicated_queue intent (bool)
+  *
+  * @return amxd_status_t Status code:
+  *         - amxd_status_ok: Successfully removed descriptor
+  *         - amxd_status_unknown_error: Entry not found, driver error, or deletion failed
+  */
+-static amxd_status_t s_removeQosMgmtDescriptor(T_AccessPoint* pAP, size_t qmid, const char* client_mac, const char* descriptor) {
++static amxd_status_t s_removeQosMgmtDescriptor(T_AccessPoint* pAP, size_t qmid, const char* client_mac, const char* descriptor, swl_macBin_t bstaMac, bool dedicatedQueueIntent) {
+     ASSERT_NOT_NULL(pAP, amxd_status_unknown_error, ME, "NULL");
+     ASSERT_NOT_NULL(client_mac, amxd_status_unknown_error, ME, "NULL");
+ 
+@@ -463,7 +467,7 @@
+                 free(entryMac);
+                 return amxd_status_unknown_error;
+             }
+-            swl_rc_ne status = pAP->pFA->mfn_wvap_set_qosmgmt_descriptor(pAP, qmid, descriptor, macBin);
++            swl_rc_ne status = pAP->pFA->mfn_wvap_set_qosmgmt_descriptor(pAP, qmid, descriptor, macBin, bstaMac, dedicatedQueueIntent);
+             if(status != SWL_RC_OK) {
+                 SAH_TRACEZ_ERROR(ME, "Failed to remove QoS management descriptor: %d", status);
+                 free(entryMac);
+@@ -505,6 +509,19 @@
+         return state;
+     }
+ 
++    const char* bstaMacAddress = GET_CHAR(args, "bstaMacAddress");
++    swl_macBin_t bstaMacBin;
++    if(swl_str_isEmpty(bstaMacAddress)) {
++        ASSERT_NOT_NULL(pAP->pSSID, state, ME, "%s: no SSID", pAP->alias);
++        memcpy(bstaMacBin.bMac, pAP->pSSID->BSSID, ETHER_ADDR_LEN);
++    } else {
++        ASSERT_TRUE(swl_typeMacBin_fromChar(&bstaMacBin, bstaMacAddress), state, ME,
++                    "Invalid bstaMacAddress: %s", bstaMacAddress);
++    }
++
++    amxc_var_t* dqIntentArg = GET_ARG(args, "DedicatedQueueIntent");
++    bool dedicatedQueueIntent = (dqIntentArg != NULL) ? amxc_var_dyncast(bool, dqIntentArg) : true;
++
+     if(!swl_mac_charIsValidStaMac((swl_macChar_t*) client_mac)) {
+         SAH_TRACEZ_ERROR(ME, "Invalid STA MAC address for SCS_CONFIGURE: %s", client_mac);
+         return state;
+@@ -573,10 +590,10 @@
+ 
+     switch(req_type) {
+     case 0:
+-        state = s_addQosMgmtDescriptor(pAP, qmid, client_mac, descriptor);
++        state = s_addQosMgmtDescriptor(pAP, qmid, client_mac, descriptor, bstaMacBin, dedicatedQueueIntent);
+         break;
+     case 1:
+-        state = s_removeQosMgmtDescriptor(pAP, qmid, client_mac, descriptor);
++        state = s_removeQosMgmtDescriptor(pAP, qmid, client_mac, descriptor, bstaMacBin, dedicatedQueueIntent);
+         break;
+     case 2: {
+         /* For modify, set req_type to 1 before remove */
+@@ -587,12 +604,12 @@
+             mod_desc[7] = '1';
+         }
+         /* set req_type to 0 before add*/
+-        state = s_removeQosMgmtDescriptor(pAP, qmid, client_mac, mod_desc);
++        state = s_removeQosMgmtDescriptor(pAP, qmid, client_mac, mod_desc, bstaMacBin, dedicatedQueueIntent);
+         if(strlen(mod_desc) >= 8) {
+             mod_desc[6] = '0';
+             mod_desc[7] = '0';
+         }
+-        state = s_addQosMgmtDescriptor(pAP, qmid, client_mac, mod_desc);
++        state = s_addQosMgmtDescriptor(pAP, qmid, client_mac, mod_desc, bstaMacBin, dedicatedQueueIntent);
+         break;
+     }
+     default:
+
+-- 
+2.34.1
+
