@@ -1,0 +1,44 @@
+From: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
+Date: Tue, 18 Nov 2026 00:00:00 +0530
+Subject: [PATCH] pwhm: sync STA assoc info on WDS add; default DiscardAwgnEvent to 1
+
+Two independent changes:
+
+1. wifiGen_eventHandlers.c (s_wdsAddedEvt): call s_syncStaAssocInfo()
+   after wld_ad_add_connection_success() so that the STA's association
+   information (capabilities, MLD linkIds, etc.) is synchronised into
+   the data model immediately when a WDS entry is created, matching the
+   behaviour of the regular AP-STA-CONNECTED path.
+
+2. wld_radio.odl (DiscardAwgnEvent): change the default value from 0
+   to 1.  prplOS does not use ucode, so discarding 6GHz AWGN events
+   (discard_6g_awgn_event) must be enabled by default to prevent
+   ath12k driver crashes during AWGN simulation.
+
+Signed-off-by: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
+---
+ odl/wld_radio.odl                  | 2 +-
+ src/Plugin/wifiGen_eventHandlers.c | 1 +
+ 2 files changed, 2 insertions(+), 1 deletion(-)
+
+--- a/src/Plugin/wifiGen_eventHandlers.c
++++ b/src/Plugin/wifiGen_eventHandlers.c
+@@ -1950,6 +1950,7 @@
+
+     pAP->pFA->mfn_wvap_get_single_station_stats(pAD);
+     wld_ad_add_connection_success(pAP, pAD);
++    s_syncStaAssocInfo(pAP, pAD);
+ }
+
+ static void s_wdsRemovedEvt(void* pRef, char* ifName, char* wdsIntfName, swl_macBin_t* macAddress) {
+--- a/odl/wld_radio.odl
++++ b/odl/wld_radio.odl
+@@ -4048,7 +4048,7 @@
+ 		 */
+ 		%persistent uint32 DiscardAwgnEvent {
+ 			on action validate call check_range { min = 0, max = 1 };
+-			default 0;
++			default 1;
+ 		}
+
+ 		/**
