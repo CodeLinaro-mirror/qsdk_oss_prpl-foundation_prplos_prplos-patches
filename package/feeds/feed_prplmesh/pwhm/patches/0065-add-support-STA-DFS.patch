@@ -44,11 +44,10 @@ Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
  #endif /* __WLD_ACCESSPOINT_H__ */
 --- a/include/wld/wld_chanmgt.h
 +++ b/include/wld/wld_chanmgt.h
-@@ -90,6 +90,14 @@ void wld_chanmgt_cleanup(T_Radio* pRad);
-  */
+@@ -91,6 +91,14 @@
  void wld_chanmgt_writeDfsChannels(T_Radio* pRad);
  
-+/**
+ /**
 + * Save the current in-memory NOL history to all STA endpoints on this radio.
 + * NolHistory is non-persistent (cleared on reboot) and lives on EndPoint.{i}.
 + * Called after STA-side radar detection to persist the accumulated history
@@ -56,8 +55,10 @@ Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
 + */
 +void wld_chanmgt_saveNolHistoryToEndpoints(T_Radio* pRad);
 +
- swl_rc_ne wld_chanmgt_reportCurrentChanspec(T_Radio* pR, swl_chanspec_t chanspec, wld_channelChangeReason_e reason);
- swl_rc_ne wld_chanmgt_setTargetChanspec(T_Radio* pR, swl_chanspec_t chanspec, bool direct, wld_channelChangeReason_e reason, const char* reasonExt);
++/**
+  * @brief report new current channel specification, applied by the driver
+  * @param pR radio context
+  * @param chanspec new channel specification
  
 --- a/include/wld/wld_channel.h
 +++ b/include/wld/wld_channel.h
@@ -727,9 +728,9 @@ Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
  #include "wld_wpaCtrl_api.h"
  #include "wld_epMld.h"
 +#include "wld_rad_nl80211.h"
+ #include "wld_epFh.h"
  
  /* Function prototypes for helpers. */
- static void s_setEndpointStatus(T_EndPoint* pEP,
 @@ -270,6 +271,243 @@ static void s_setMultiAPProfile_pwf(void
      SAH_TRACEZ_OUT(ME);
  }

@@ -65,19 +65,20 @@ diff --git a/src/nl80211/wld_hostapd_cfgFile.c b/src/nl80211/wld_hostapd_cfgFile
 index d663225..9c1aacf 100644
 --- a/src/nl80211/wld_hostapd_cfgFile.c
 +++ b/src/nl80211/wld_hostapd_cfgFile.c
-@@ -1020,6 +1020,12 @@ static bool s_setVapCommonConfig(T_AccessPoint* pAP, swl_mapChar_t* vapConfigMap
+@@ -1089,6 +1089,13 @@
+         swl_mapCharFmt_addValInt32(vapConfigMap, "disable_11be", !enableVap11be);
+     }
  
-     bool enableRad11be = wld_rad_is11beUsable(pRad);
-     bool enableVap11be = enableRad11be;
 +    bool enableRad11ax = (wld_rad_checkEnabledRadStd(pRad, SWL_RADSTD_AX) ||
 +                          wld_rad_checkEnabledRadStd(pRad, SWL_RADSTD_BE));
 +    if(pAP->disable11ax && enableRad11ax) {
 +        SAH_TRACEZ_INFO(ME, "%s: disable_11ax=1 (downgrade to 11ac/11n)", pAP->alias);
 +        swl_mapChar_addOrSet(vapConfigMap, "disable_11ax", "1");
 +    }
-     if(enableRad11be && wld_rad_isMloCapable(pRad)) {
-         if(wld_mld_isLinkUsable(pSSID->pMldLink)) {
-             wld_mld_t* pMld = pSSID->pMldLink->pMld;
++
+     swl_security_mfpMode_e mfp = swl_security_getTargetMfpMode(pAP->secModeEnabled, pAP->mfpConfig);
+     bool isH2E = pAP->pFA->mfn_misc_has_support(pAP->pRadio, pAP, "SAE_PWE", 0);
+     bool is6g = (pAP->pRadio->operatingFrequencyBand == SWL_FREQ_BAND_EXT_6GHZ);
 diff --git a/src/wld_accesspoint.c b/src/wld_accesspoint.c
 index 3693d23..1c47487 100644
 --- a/src/wld_accesspoint.c

@@ -826,13 +826,13 @@ Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
  
  #define ME "genEvt"
  #define ACLDENY_EVENT_STR "<3>ACL-DENY"
-@@ -273,7 +274,12 @@ static void s_saveChanChanged(T_Radio* p
-     ASSERTS_NOT_NULL(pRad, , ME, "NULL");
-     ASSERTS_NOT_NULL(pChanSpec, , ME, "NULL");
-     ASSERTS_TRUE(pChanSpec->channel > 0, , ME, "invalid chan");
+@@ -305,7 +305,12 @@
+     ASSERTS_NOT_NULL(pRad, SWL_RC_INVALID_PARAM, ME, "NULL");
+     ASSERTS_NOT_NULL(pChanSpec, SWL_RC_INVALID_PARAM, ME, "NULL");
+     ASSERTS_TRUE(pChanSpec->channel > 0, SWL_RC_INVALID_PARAM, ME, "invalid chan");
 -    if((reason != CHAN_REASON_EP_MOVE) && (pRad->targetChanspec.reason == reason)) {
 +    /*
-+     * CHAN_REASON_AWGN: the driver autonomously selects a new channel — there is no
++     * CHAN_REASON_AWGN: the driver autonomously selects a new channel - there is no
 +     * PWHM-initiated target chanspec. Skip the target-mismatch check so the reason
 +     * is not overwritten to CHAN_REASON_INITIAL.
 +     */
@@ -840,20 +840,6 @@ Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
          swl_chanspec_t chSpec = *pChanSpec;
          if(pRad->targetChanspec.chanspec.extensionHigh == SWL_CHANSPEC_EXT_AUTO) {
              chSpec.extensionHigh = SWL_CHANSPEC_EXT_AUTO;
-@@ -418,7 +424,12 @@ static void s_chanSwitchStartedCb(void*
-                        swl_freqBandExt_str[chanSpec->band]);
- 
-     if(!wld_rad_hasRunningEndpoint(pRad)) {
--        s_saveChanChanged(pRad, chanSpec, pRad->targetChanspec.reason);
-+        /*
-+         * Defer to s_chanSwitchCb so the QCA vendor event (e.g. AWGN reason)
-+         * can set targetChanspec.reason before the chanspec is committed.
-+         */
-+        SAH_TRACEZ_WARNING(ME, "%s: no EP running, deferring chanspec update to channel-switch completion event",
-+                           pRad->Name);
-         return;
-     }
- 
 @@ -833,6 +844,14 @@ static void s_awgnInterferenceDetectedCb
      T_Radio* pRad = (T_Radio*) userData;
      ASSERT_NOT_NULL(pRad, , ME, "NULL");

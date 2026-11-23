@@ -23,11 +23,15 @@ Signed-off-by: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
 
 --- a/src/Plugin/wifiGen_eventHandlers.c
 +++ b/src/Plugin/wifiGen_eventHandlers.c
-@@ -1950,6 +1950,7 @@
-
+@@ -2107,8 +2107,9 @@ static void s_wdsAddedEvt(void* pRef, char* ifName, char* wdsIntfName, swl_macB
      pAP->pFA->mfn_wvap_get_single_station_stats(pAD);
-     wld_ad_add_connection_success(pAP, pAD);
-+    s_syncStaAssocInfo(pAP, pAD);
+     if(pAD->seen) {
+         wld_ad_add_connection_try(pAP, pAD);
+         if(swl_security_isApModeValid(pAD->assocCaps.currentSecurity)) {
+             wld_ad_add_connection_success(pAP, pAD);
++            s_syncStaAssocInfo(pAP, pAD);
+         }
+     }
  }
 
  static void s_wdsRemovedEvt(void* pRef, char* ifName, char* wdsIntfName, swl_macBin_t* macAddress) {

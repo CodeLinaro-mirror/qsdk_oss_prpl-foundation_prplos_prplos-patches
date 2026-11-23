@@ -232,7 +232,7 @@ Signed-off-by: Nikhil Gurram <nikhgurr@qti.qualcomm.com>
  swl_rc_ne wld_ap_hostapd_addBssConf(T_AccessPoint* pAP) {
      ASSERT_NOT_NULL(pAP, SWL_RC_INVALID_PARAM, ME, "NULL pAP");
      T_Radio* pRad = pAP->pRadio;
-@@ -1727,10 +1837,38 @@
+@@ -1904,10 +1904,38 @@
      const char* confFilePath = wld_wpaCtrlInterface_getCfgFilePath(pAP->wpaCtrlInterface);
      ASSERTI_FALSE(swl_str_isEmpty(confFilePath), SWL_RC_ERROR, ME, "%s: empty config file", pAP->alias);
  
@@ -259,7 +259,7 @@ Signed-off-by: Nikhil Gurram <nikhgurr@qti.qualcomm.com>
 +
      SAH_TRACEZ_INFO(ME, "%s: adding bss config using %s", pAP->alias, confFilePath);
      uint32_t radioIdx = wld_rad_nl80211_getRadioIdx(pRad);
-     swl_rc_ne rc = wld_wpaCtrl_sendCmdFmtCheckResponse(pgIface, "OK", "ADD bss_config=%s.%u:%s",
+     swl_rc_ne rc = wld_wpaCtrl_sendCmdFmtCheckResponse(pgIface, WLD_WPACTRL_REPLY_OK, "ADD bss_config=%s.%u:%s",
                                                         pRad->wiphyName, radioIdx, confFilePath);
 +    if(quietAdd && !s_quietMloAddConfig(confFilePath, false)) {
 +        SAH_TRACEZ_ERROR(ME, "%s: failed to restore ADD config file", pAP->alias);
@@ -269,7 +269,7 @@ Signed-off-by: Nikhil Gurram <nikhgurr@qti.qualcomm.com>
 +        wld_hostapd_deleteConfig(config);
 +    }
      ASSERT_TRUE(swl_rc_isOk(rc), rc, ME, "%s: fail to add bss config", pAP->alias);
- 
+
      return rc;
 --- a/src/nl80211/wld_ssid_nl80211.c
 +++ b/src/nl80211/wld_ssid_nl80211.c
@@ -325,15 +325,14 @@ Signed-off-by: Nikhil Gurram <nikhgurr@qti.qualcomm.com>
  swl_rc_ne wld_ssid_nl80211_getInterfaceInfoExt(T_SSID* pSSID, wld_nl80211_ifaceInfo_t* pIfaceInfo, int32_t* pLinkId) {
      wld_nl80211_ifaceInfo_t ifaceInfo;
      memset(&ifaceInfo, 0, sizeof(ifaceInfo));
-@@ -93,26 +138,27 @@
+@@ -138,25 +138,27 @@
      ASSERT_NOT_NULL(pSSID, SWL_RC_INVALID_PARAM, ME, "No ssid");
      T_Radio* pRad = pSSID->RADIO_PARENT;
      ASSERT_NOT_NULL(pRad, SWL_RC_INVALID_STATE, ME, "No mapped radio");
 -    swl_macBin_t* pLinkMac = (swl_macBin_t*) wld_ssid_getLinkMac(pSSID);
--
+ 
      swl_rc_ne rc = SWL_RC_NOT_AVAILABLE;
-     if(((wld_ssid_isMLDReady(pSSID) && wld_ssid_hasValidMLDRole(pSSID)) || wld_ssid_hasValidMLDLinkID(pSSID)) &&
-        ((ifIndex = wld_ssid_nl80211_getPrimaryLinkIfIndex(pSSID)) > 0) &&
+     if(((ifIndex = wld_ssid_nl80211_getPrimaryLinkIfIndex(pSSID)) > 0) &&
         (wld_nl80211_getInterfaceInfo(wld_nl80211_getSharedState(), ifIndex, &ifaceInfo) >= SWL_RC_OK) &&
         s_matchSsidIfType(pSSID, &ifaceInfo)) {
 -        /** Fetch link in primary nl80211 iface info, with linkId and relative radio's freq band */
@@ -344,7 +343,6 @@ Signed-off-by: Nikhil Gurram <nikhgurr@qti.qualcomm.com>
 -        if((wld_nl80211_findIfaceByLinkMac(wld_nl80211_getSharedState(), pLinkMac, &ifaceInfo, &linkId) >= SWL_RC_OK) &&
 -           s_matchSsidIfType(pSSID, &ifaceInfo)) {
 -            rc = wld_nl80211_fetchIfaceLinkInfo(&ifaceInfo, pRad->operatingFrequencyBand, pLinkMac, linkId, &linkId);
--        }
 +        if(wld_ssid_getType(pSSID) == WLD_SSID_TYPE_EP) {
 +            /* The negotiated STA link MAC/ID may not be cached yet. Resolve
 +             * by band only on this endpoint's configured primary interface;
@@ -353,11 +351,11 @@ Signed-off-by: Nikhil Gurram <nikhgurr@qti.qualcomm.com>
 +                                              wld_ssid_getLinkMac(pSSID), MLO_LINK_ID_UNKNOWN, &linkId);
 +        } else {
 +            rc = s_matchSsidLink(pSSID, &ifaceInfo, &linkId);
-+        }
-+    }
+         }
+     }
 +    if(!swl_rc_isOk(rc)) {
 +        rc = s_findSsidLink(pSSID, &ifaceInfo, &linkId);
-     }
++    }
      ASSERTI_TRUE(swl_rc_isOk(rc), rc, ME, "SSID[%s] link:Id(%d)/Band(%s)/Mac(%s) not found",
                   pSSID->Name, wld_ssid_getMLDLinkID(pSSID),
 -                 swl_freqBandExt_str[pRad->operatingFrequencyBand], swl_typeMacBin_toBuf32Ref(pLinkMac).buf);

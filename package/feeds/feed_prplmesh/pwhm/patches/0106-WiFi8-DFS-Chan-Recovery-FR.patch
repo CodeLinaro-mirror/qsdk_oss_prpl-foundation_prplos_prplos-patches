@@ -83,10 +83,10 @@ index 65033bf..55b714a 100644
 +    return false;
 +}
 +
- static void s_saveChanChanged(T_Radio* pRad, swl_chanspec_t* pChanSpec, wld_channelChangeReason_e reason) {
-     ASSERTS_NOT_NULL(pRad, , ME, "NULL");
-     ASSERTS_NOT_NULL(pChanSpec, , ME, "NULL");
-@@ -515,12 +525,20 @@ static void s_saveChanChanged(T_Radio* pRad, swl_chanspec_t* pChanSpec, wld_chan
+ static swl_rc_ne s_saveChanChanged(T_Radio* pRad, swl_chanspec_t* pChanSpec, wld_channelChangeReason_e reason) {
+     ASSERTS_NOT_NULL(pRad, SWL_RC_INVALID_PARAM, ME, "NULL");
+     ASSERTS_NOT_NULL(pChanSpec, SWL_RC_INVALID_PARAM, ME, "NULL");
+@@ -515,12 +525,20 @@ static swl_rc_ne s_saveChanChanged(T_Radio* pRad, swl_chanspec_t* pChanSpec, wld_chan
                                 pRad->Name, swl_typeChanspecExt_toBuf32Ref(pChanSpec).buf,
                                 swl_typeChanspecExt_toBuf32(pRad->targetChanspec.chanspec).buf,
                                 g_wld_channelChangeReason_str[reason]);
@@ -109,29 +109,16 @@ index 65033bf..55b714a 100644
                  reason = CHAN_REASON_DFS;
              } else if(wld_rad_hasRunningEndpoint(pRad)) {
                  reason = CHAN_REASON_EP_MOVE;
-@@ -664,9 +682,7 @@ static void s_chanSwitchStartedCb(void* userData, char* ifName _UNUSED, swl_chan
-         if(wld_secDmn_isEnabled(pRad->hostapd)) {
-             SAH_TRACEZ_WARNING(ME, "%s: DCS-triggered CSA (no EP): issuing CHAN_SWITCH to co-radio VAPs (ch=%d bw=%s)",
-                                pRad->Name, chanSpec->channel, swl_bandwidth_str[chanSpec->bandwidth]);
--            pRad->targetChanspec.chanspec = *chanSpec;
--            pRad->targetChanspec.reason = CHAN_REASON_EP_MOVE;
--            wld_rad_hostapd_switchChannel(pRad);
-+            wld_rad_hostapd_switchChannelExt(pRad, chanSpec);
-             return;
-         }
-         /*
-@@ -700,9 +716,7 @@ static void s_chanSwitchStartedCb(void* userData, char* ifName _UNUSED, swl_chan
-                                chanSpec->channel, swl_bandwidth_str[chanSpec->bandwidth],
-                                pFhRad->Name);
-             if(wld_secDmn_isEnabled(pFhRad->hostapd)) {
--                pFhRad->targetChanspec.chanspec = *chanSpec;
--                pFhRad->targetChanspec.reason = CHAN_REASON_EP_MOVE;
--                wld_rad_hostapd_switchChannel(pFhRad);
-+                wld_rad_hostapd_switchChannelExt(pFhRad, chanSpec);
-             } else {
-                 SAH_TRACEZ_WARNING(ME, "%s: hostapd not active on FH radio %s, cannot pre-switch FH VAPs",
-                                    pRad->Name, pFhRad->Name);
-@@ -735,9 +749,7 @@ static void s_chanSwitchStartedCb(void* userData, char* ifName _UNUSED, swl_chan
+@@ -676,7 +676,5 @@ static void s_chanSwitchStartedCb(void* userData, char* ifName _UNUSED, swl_chan
+         SAH_TRACEZ_WARNING(ME, "%s: DCS-triggered CSA (no EP): issuing CHAN_SWITCH to co-radio VAPs (ch=%d bw=%s)",
+                            pRad->Name, chanSpec->channel, swl_bandwidth_str[chanSpec->bandwidth]);
+-        pRad->targetChanspec.chanspec = *chanSpec;
+-        pRad->targetChanspec.reason = CHAN_REASON_EP_MOVE;
+-        wld_rad_hostapd_switchChannel(pRad);
++        wld_rad_hostapd_switchChannelExt(pRad, chanSpec);
+         return;
+     }
+@@ -703,8 +701,6 @@ static void s_chanSwitchStartedCb(void* userData, char* ifName _UNUSED, swl_chan
          SAH_TRACEZ_WARNING(ME, "%s: BH EP + FH VAP on same radio (ch=%d bw=%s punct=0x%x): issuing CHAN_SWITCH",
                             pRad->Name, chanSpec->channel,
                             swl_bandwidth_str[chanSpec->bandwidth], chanSpec->punctBitmap);
@@ -139,7 +126,6 @@ index 65033bf..55b714a 100644
 -        pRad->targetChanspec.reason = CHAN_REASON_EP_MOVE;
 -        wld_rad_hostapd_switchChannel(pRad);
 +        wld_rad_hostapd_switchChannelExt(pRad, chanSpec);
-         return;
      }
  
 diff --git a/src/nl80211/wld_hostapd_cfgFile.c b/src/nl80211/wld_hostapd_cfgFile.c

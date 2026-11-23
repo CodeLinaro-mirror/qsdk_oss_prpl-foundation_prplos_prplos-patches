@@ -41,7 +41,7 @@ Signed-off-by: deepaku <deepaku@qti.qualcomm.com>
      memcpy(pAD->MACAddress, macAddress->bMac, ETHER_ADDR_LEN);
 --- a/src/Plugin/wifiGen_vap.c
 +++ b/src/Plugin/wifiGen_vap.c
-@@ -324,16 +324,20 @@
+@@ -355,6 +355,15 @@
          } else if(pStationInfo->flags.authenticated == SWL_TRL_TRUE) {
              wld_ad_add_connection_try(pAP, pAD);
          }
@@ -57,13 +57,3 @@ Signed-off-by: deepaku <deepaku@qti.qualcomm.com>
      }
      free(pAllStaInfo);
      return nrStations;
- }
- 
--/*
-- * lowest period since last refresh of assoc dev info in ms
-- * to avoid too frequent low level requests
-- */
--#define MIN_AD_INFO_REFRESH_PERIOD_MS 500
- static bool s_isStationInfoOld(T_AssociatedDevice* pAD) {
-     ASSERTS_NOT_NULL(pAD, false, ME, "NULL");
-     swl_timeSpecMono_t now = swl_timespec_getMonoVal();

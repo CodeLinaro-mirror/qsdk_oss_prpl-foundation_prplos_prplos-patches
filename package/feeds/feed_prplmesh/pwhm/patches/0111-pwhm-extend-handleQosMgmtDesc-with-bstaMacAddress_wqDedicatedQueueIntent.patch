@@ -180,22 +180,19 @@ diff --git a/src/ApMgt/wld_ap_qosmgmt.c b/src/ApMgt/wld_ap_qosmgmt.c
      if(!swl_mac_charIsValidStaMac((swl_macChar_t*) client_mac)) {
          SAH_TRACEZ_ERROR(ME, "Invalid STA MAC address for SCS_CONFIGURE: %s", client_mac);
          return state;
-@@ -573,10 +590,10 @@
- 
+@@ -1048,9 +1048,9 @@
      switch(req_type) {
      case 0:
 -        state = s_addQosMgmtDescriptor(pAP, qmid, client_mac, descriptor);
 +        state = s_addQosMgmtDescriptor(pAP, qmid, client_mac, descriptor, bstaMacBin, dedicatedQueueIntent);
+         SAH_TRACEZ_INFO(ME, "Add QoS Descriptor: qmid=%d, mac=%s", qmid, client_mac);
          break;
      case 1:
 -        state = s_removeQosMgmtDescriptor(pAP, qmid, client_mac, descriptor);
 +        state = s_removeQosMgmtDescriptor(pAP, qmid, client_mac, descriptor, bstaMacBin, dedicatedQueueIntent);
+         SAH_TRACEZ_INFO(ME, "Remove QoS Descriptor: qmid=%d, mac=%s", qmid, client_mac);
          break;
-     case 2: {
-         /* For modify, set req_type to 1 before remove */
-@@ -587,12 +604,12 @@
-             mod_desc[7] = '1';
-         }
+@@ -1063,8 +1063,8 @@
          /* set req_type to 0 before add*/
 -        state = s_removeQosMgmtDescriptor(pAP, qmid, client_mac, mod_desc);
 +        state = s_removeQosMgmtDescriptor(pAP, qmid, client_mac, mod_desc, bstaMacBin, dedicatedQueueIntent);
@@ -205,9 +202,7 @@ diff --git a/src/ApMgt/wld_ap_qosmgmt.c b/src/ApMgt/wld_ap_qosmgmt.c
          }
 -        state = s_addQosMgmtDescriptor(pAP, qmid, client_mac, mod_desc);
 +        state = s_addQosMgmtDescriptor(pAP, qmid, client_mac, mod_desc, bstaMacBin, dedicatedQueueIntent);
-         break;
-     }
-     default:
+         SAH_TRACEZ_INFO(ME, "Modify QoS Descriptor: qmid=%d, mac=%s", qmid, client_mac);
 
 -- 
 2.34.1

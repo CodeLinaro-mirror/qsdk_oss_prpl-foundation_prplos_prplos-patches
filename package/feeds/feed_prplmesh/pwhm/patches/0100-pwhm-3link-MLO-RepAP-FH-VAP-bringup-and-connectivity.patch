@@ -6,37 +6,8 @@ Signed-off-by: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
 ---
 --- a/src/Plugin/wifiGen_fsm.c
 +++ b/src/Plugin/wifiGen_fsm.c
-@@ -1735,7 +1735,27 @@
-         T_EndPoint* pEnabledEP = wld_rad_getEnabledEndpoint(pRad);
-         wld_wpaSupp_ep_getConnState(pEnabledEP, &connState);
-         if((connState == EPCS_IDLE) || (connState == EPCS_DISABLED) ||
--           (connState == EPCS_PASSIVE)) {
-+           (connState == EPCS_PASSIVE) || (connState == EPCS_DISCOVERING)) {
-+            /* Also skip if any MLO neighbour EP is already CONNECTED: bSTA
-+             * is still establishing remaining MLO links (link-discovery scan
-+             * is active).  FH restore now would trigger AP MLD rebuild while
-+             * that scan is running, causing "Match found -> deauthenticate". */
-+            T_SSID* pSSID = (pEnabledEP != NULL) ? pEnabledEP->pSSID : NULL;
-+            if(pSSID && pSSID->pMldLink) {
-+                wld_for_eachNeighMldLink_safe(pNgLink, pSSID->pMldLink) {
-+                    T_SSID* pNgSSID = wld_mld_getLinkSsid(pNgLink);
-+                    if(!pNgSSID || (pNgSSID == pSSID)) {
-+                        continue;
-+                    }
-+                    T_EndPoint* pNgEP = pNgSSID->ENDP_HOOK;
-+                    if(pNgEP && (pNgEP->connectionStatus == EPCS_CONNECTED)) {
-+                        SAH_TRACEZ_WARNING(ME, "%s: MLO neighbour EP %s connected; "
-+                                               "skip FH restore (link-discovery scan active)",
-+                                               pRad->Name, pNgEP->Name);
-+                        return;
-+                    }
-+                }
-+            }
-             SAH_TRACEZ_INFO(ME, "%s: restore fronthaul chanspec conf", pRad->Name);
-             swl_chanspec_t tgt = wld_chanmgt_getTgtChspec(pRad);
-             if(!wld_channel_is_band_usable(tgt) && (pEnabledEP != NULL)) {
-@@ -1945,19 +1965,11 @@
-     if(wld_rad_hasMloSupport(pRad) && s_checkHapdDown(pRad)) {
+@@ -1978,19 +1978,11 @@
+     if(wld_rad_hasMloSupport(pRad) && wifiGen_hapd_checkDown(pRad)) {
          SAH_TRACEZ_WARNING(ME, "%s: MLO radio FH down before ENABLE: flushing stale MLD link state",
                             pRad->Name);
 -        /* Send DISABLE to every AP BSS interface so all AP vdevs on this radio
@@ -49,17 +20,17 @@ Signed-off-by: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
 -        wld_rad_forEachAp(pDisableAP, pRad) {
 -            if(pDisableAP && wld_wpaCtrlInterface_isReady(pDisableAP->wpaCtrlInterface)) {
 -                wld_wpaCtrl_sendCmdCheckResponseExt(pDisableAP->wpaCtrlInterface,
--                                                    "DISABLE", "OK", 5000);
+-                                                    "DISABLE", WLD_WPACTRL_REPLY_OK, 5000);
 -            }
 -        }
-+        /* AP vdevs are already down (s_checkHapdDown==true guarantees CM_RAD_DOWN),
++        /* AP vdevs are already down (wifiGen_hapd_checkDown==true guarantees CM_RAD_DOWN),
 +         * so their channel contexts are already released — no DISABLE needed.
 +         * Sending DISABLE to already-disabled interfaces causes ath12k to process
 +         * a firmware-level vdev teardown on the same radio, which implicitly
 +         * deauthenticates a connected bSTA (locally-generated reason=3 disconnect). */
          wld_rad_resetApMldLinks(pRad);
      }
-     wld_rad_hostapd_enable(pRad);
+     wifiGen_hapd_restoreMainIface(pRad);
 @@ -1977,7 +1989,7 @@
         wld_secDmn_isGrpMember(pRad->hostapd)) {
          T_AccessPoint* pAP = NULL;
@@ -218,3 +189,32 @@ Signed-off-by: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
                  }
              }
          }
+--- a/src/EpMgt/wld_epFh.c
++++ b/src/EpMgt/wld_epFh.c
+@@ -169,6 +169,26 @@ static void s_checkBhToRestoreFronthaul(T_Radio* pRad) {
+     if(pEP != NULL) {
+         connState = pEP->connectionStatus;
+     }
++    /* Also skip if any MLO neighbour EP is already CONNECTED: bSTA
++     * is still establishing remaining MLO links (link-discovery scan
++     * is active).  FH restore now would trigger AP MLD rebuild while
++     * that scan is running, causing "Match found -> deauthenticate". */
++    T_SSID* pSSID = (pEP != NULL) ? pEP->pSSID : NULL;
++    if(pSSID && pSSID->pMldLink) {
++        wld_for_eachNeighMldLink_safe(pNgLink, pSSID->pMldLink) {
++            T_SSID* pNgSSID = wld_mld_getLinkSsid(pNgLink);
++            if(!pNgSSID || (pNgSSID == pSSID)) {
++                continue;
++            }
++            T_EndPoint* pNgEP = pNgSSID->ENDP_HOOK;
++            if(pNgEP && (pNgEP->connectionStatus == EPCS_CONNECTED)) {
++                SAH_TRACEZ_WARNING(ME, "%s: MLO neighbour EP %s connected; "
++                                       "skip FH restore (link-discovery scan active)",
++                                       pRad->Name, pNgEP->Name);
++                return;
++            }
++        }
++    }
+     if((connState == EPCS_DISCOVERING) ||
+        (connState == EPCS_WPS_PAIRING) ||
+        (connState == EPCS_WPS_PAIRINGDONE) ||

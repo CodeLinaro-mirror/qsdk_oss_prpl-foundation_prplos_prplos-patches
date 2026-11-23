@@ -223,11 +223,17 @@ Index: pwhm-v7.27.4/include/wld/wld.h
 ===================================================================
 --- pwhm-v7.27.4.orig/include/wld/wld.h
 +++ pwhm-v7.27.4/include/wld/wld.h
-@@ -1739,6 +1739,7 @@ struct WLD_RADIO {
-     swl_channel_t disabledSubchannels[SWL_BW_CHANNELS_MAX]; /* Disabled Subchannel list, for 11be static channel puncturing */
-     uint32_t nrDisabledSubChannels;                         /* Nr of disabled sub channels */
-     uint8_t mLReconfigurationCount;                         /** Number of beacons with ML Reconfiguration IE before link removal */
+@@ -1739,9 +1739,10 @@ struct WLD_RADIO {
+     swl_channel_t disabledSubchannels[SWL_BW_CHANNELS_MAX];    /* Disabled Subchannel list, for 11be static channel puncturing */
+     uint32_t nrDisabledSubChannels;                            /* Nr of disabled sub channels */
+     uint8_t mLReconfigurationCount;                            /** Number of beacons with ML Reconfiguration IE before link removal */
 +    bool discardAwgnEvent;                                  /* When true, add discard_6g_awgn_event=1 to hostapd config (6GHz only) */
+ 
+     wld_sensing_exchangeTypes_m supportedSensingExchangeTypes; /* supported sensing exchange types */
+     char supportedSensingDataTypes[DATA_TYPE_MAX_LEN];         /* supported sensing data types */
+ };
+ 
+ typedef struct {
  };
  
  typedef struct {

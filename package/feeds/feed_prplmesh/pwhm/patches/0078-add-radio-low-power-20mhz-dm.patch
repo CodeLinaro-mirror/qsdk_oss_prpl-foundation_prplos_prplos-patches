@@ -28,8 +28,10 @@ diff --git a/include/wld/wld_nl80211_api.h b/include/wld/wld_nl80211_api.h
 diff --git a/src/nl80211/wld_nl80211_api.c b/src/nl80211/wld_nl80211_api.c
 --- a/src/nl80211/wld_nl80211_api.c
 +++ b/src/nl80211/wld_nl80211_api.c
-@@ -813,2 +813,20 @@
- 
+@@ -814,5 +814,24 @@
+     return rc;
+ }
+
 +swl_rc_ne wld_nl80211_setLowPower20MHz(wld_nl80211_state_t* state,
 +                                        uint32_t ifIndex,
 +                                        uint8_t linkId,
@@ -48,8 +50,9 @@ diff --git a/src/nl80211/wld_nl80211_api.c b/src/nl80211/wld_nl80211_api.c
 +    NL_ATTRS_CLEAR(&attribs);
 +    return rc;
 +}
-
++
  static swl_rc_ne s_setTxPower(wld_nl80211_state_t* state, uint32_t ifIndex, int8_t mloLinkId, enum nl80211_tx_power_setting type, int32_t dbm) {
+     NL_ATTRS(attribs, ARR(NL_ATTR_VAL(NL80211_ATTR_WIPHY_TX_POWER_SETTING, type)));
 diff --git a/src/wld_radio.c b/src/wld_radio.c
 --- a/src/wld_radio.c
 +++ b/src/wld_radio.c

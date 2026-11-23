@@ -9,7 +9,7 @@ Signed-off-by: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
 diff --git a/src/Plugin/wifiGen_radIfMgt.c b/src/Plugin/wifiGen_radIfMgt.c
 --- a/src/Plugin/wifiGen_radIfMgt.c
 +++ b/src/Plugin/wifiGen_radIfMgt.c
-@@ -404,20 +404,51 @@
+@@ -420,13 +420,16 @@
      wld_ssid_generateMac(pRad, pSSID, 0, &epMacAddr);
      bool use4Mac = (pEP != NULL) ? pEP->multiAPEnable : true;
      wld_linuxIfUtils_setState(wld_rad_getSocket(pRad), pRad->Name, false);
@@ -31,42 +31,19 @@ diff --git a/src/Plugin/wifiGen_radIfMgt.c b/src/Plugin/wifiGen_radIfMgt.c
      }
      wld_nl80211_newIfaceConf_t newIfaceConf = {
          .type = NL80211_IFTYPE_STATION,
-         .mac = epMacAddr,
-         .use4Mac = use4Mac,
+@@ -435,6 +438,12 @@
      };
--    swl_rc_ne rc = wld_nl80211_newInterfaceExt(wld_nl80211_getSharedState(), pRad->index, epIfname, &newIfaceConf, &ifaceInfo);
-+    swl_rc_ne rc;
-+    if(wiphyIfIdx > 0) {
-+        rc = wld_nl80211_newInterfaceExt(wld_nl80211_getSharedState(), wiphyIfIdx, epIfname, &newIfaceConf, &ifaceInfo);
-+    } else {
-+        /* pRad->index was zeroed by s_delInterfaceCb after the FSM teardown deleted
-+         * the STA interface.  Before falling back to wiphy-based creation, check
-+         * whether the interface already exists under its name (e.g. created by
-+         * addDefaultWiphyInterfaces after wifiGen_rad_supports ran with index=0).
-+         * If so, recover the real ifIndex so we use the correct wiphy. */
-+        uint32_t recoveredIdx = (uint32_t) if_nametoindex(pRad->Name);
-+        if(recoveredIdx > 0) {
-+            SAH_TRACEZ_WARNING(ME, "%s: rad ifIndex was 0, recovered ifIndex %u via if_nametoindex",
-+                               pRad->Name, recoveredIdx);
-+            pRad->index = (int) recoveredIdx;
-+            rc = wld_nl80211_newInterfaceExt(wld_nl80211_getSharedState(), recoveredIdx, epIfname, &newIfaceConf, &ifaceInfo);
-+        } else {
-+            /* Interface truly does not exist — recreate via wiphy (set at startup,
-+             * never cleared by FSM teardown). */
-+            SAH_TRACEZ_WARNING(ME, "%s: rad ifIndex is 0, creating ep iface %s via wiphy %u",
-+                               pRad->Name, epIfname, pRad->wiphy);
-+            rc = wld_nl80211_newWiphyInterface(wld_nl80211_getSharedState(), pRad->wiphy, epIfname, &newIfaceConf, &ifaceInfo);
-+        }
-+        if(swl_rc_isOk(rc) && (ifaceInfo.ifIndex > 0)) {
-+            SAH_TRACEZ_WARNING(ME, "%s: updating rad ifIndex to %d after ep iface creation",
-+                               pRad->Name, ifaceInfo.ifIndex);
-+            pRad->index = ifaceInfo.ifIndex;
-+            pRad->wDevId = ifaceInfo.wDevId;
-+        }
-+    }
+     swl_rc_ne rc = wld_nl80211_newWiphyInterface(wld_nl80211_getSharedState(), pRad->wiphy, epIfname, &newIfaceConf, &ifaceInfo);
      ASSERT_TRUE(swl_rc_isOk(rc), rc, ME, "%s: fail to create new ep iface %s", pRad->Name, epIfname);
++    if(ifaceInfo.ifIndex > 0) {
++        SAH_TRACEZ_WARNING(ME, "%s: updating rad ifIndex to %d after ep iface creation",
++                           pRad->Name, ifaceInfo.ifIndex);
++        pRad->index = ifaceInfo.ifIndex;
++        pRad->wDevId = ifaceInfo.wDevId;
++    }
      wld_linuxIfUtils_setMac(wld_rad_getSocket(pRad), epIfname, &epMacAddr);
  
+ End:
 diff --git a/src/Features/persist/wld_persist_on.c b/src/Features/persist/wld_persist_on.c
 --- a/src/Features/persist/wld_persist_on.c
 +++ b/src/Features/persist/wld_persist_on.c

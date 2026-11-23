@@ -51,7 +51,7 @@ diff --git a/src/nl80211/wld_hostapd_cfgFile.c b/src/nl80211/wld_hostapd_cfgFile
 index a2ee252..3b35f64 100644
 --- a/src/nl80211/wld_hostapd_cfgFile.c
 +++ b/src/nl80211/wld_hostapd_cfgFile.c
-@@ -1246,6 +1246,11 @@ static bool s_setVapCommonConfig(T_AccessPoint* pAP, swl_mapChar_t* vapConfigMap
+@@ -1329,6 +1329,11 @@
          SAH_TRACEZ_INFO(ME, "%s: disable_11ax=1 (downgrade to 11ac/11n)", pAP->alias);
          swl_mapChar_addOrSet(vapConfigMap, "disable_11ax", "1");
      }
@@ -60,9 +60,9 @@ index a2ee252..3b35f64 100644
 +        SAH_TRACEZ_INFO(ME, "%s: disable_11bn=1 (downgrade to 11be/EHT)", pAP->alias);
 +        swl_mapChar_addOrSet(vapConfigMap, "disable_11bn", "1");
 +    }
-     if(enableRad11be && wld_rad_isMloCapable(pRad)) {
-         if(wld_mld_isLinkUsable(pSSID->pMldLink)) {
-             wld_mld_t* pMld = pSSID->pMldLink->pMld;
+ 
+     swl_security_mfpMode_e mfp = swl_security_getTargetMfpMode(pAP->secModeEnabled, pAP->mfpConfig);
+     bool isH2E = pAP->pFA->mfn_misc_has_support(pAP->pRadio, pAP, "SAE_PWE", 0);
 diff --git a/src/wld_accesspoint.c b/src/wld_accesspoint.c
 index ae95055..3e83525 100644
 --- a/src/wld_accesspoint.c

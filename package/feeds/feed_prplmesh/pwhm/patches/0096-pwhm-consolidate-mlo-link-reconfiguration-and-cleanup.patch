@@ -370,16 +370,16 @@ Signed-off-by: Nikhil Gurram <nikhgurr@qti.qualcomm.com>
              return true;
          }
  
-@@ -602,7 +874,8 @@
+@@ -934,7 +934,8 @@
              }
              return true;
-         } else if(!enable) {
+         } else if(!enable && hasReadyGlobalCtrlIface) {
 -            if(wld_rad_hasMbssidAds(pRad) && (pAP != pMainAPCur)) {
 +            if(wld_rad_hasMbssidAds(pRad) && (pAP != pMainAPCur) &&
-+               !s_isLinkRemoveSupported(pRad) && !s_hasForeignMldOnRadio(pAP, pRad)) {
-                 SAH_TRACEZ_WARNING(ME, "%s: disabling non Tx BSS, scheduling re-add link of Tx bss %s", pAP->alias, pMainAPCur->alias);
-                 s_clearApAcAction(pRad, GEN_FSM_ENABLE_AP);
-                 s_schedNextAction(SECDMN_ACTION_OK_NEED_RE_ADD_LINK, pMainAPCur, pRad);
++               !s_hasForeignMldOnRadio(pAP, pRad)) {
+                 bool isRemoveLinkSupported = s_isLinkRemoveSupported(pRad);
+                 bool isMultiLink = s_hasPartnerAPMLDLinks(pAP);
+                 if(isRemoveLinkSupported && isMultiLink) {
 @@ -654,6 +927,38 @@
      return true;
  }
@@ -575,7 +575,7 @@ Signed-off-by: Nikhil Gurram <nikhgurr@qti.qualcomm.com>
      wld_wpaCtrlMngr_checkAllIfaces(wld_secDmn_getWpaCtrlMgr(pRad->hostapd));
      setBitLongArray(pRad->fsmRad.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_SYNC_STATE);
      wld_vap_updateState(pAP);
-@@ -724,55 +1084,11 @@
+@@ -1152,91 +1152,39 @@
  }
  
  /**
@@ -598,9 +598,9 @@ Signed-off-by: Nikhil Gurram <nikhgurr@qti.qualcomm.com>
 -    ASSERTI_TRUE(s_isLinkRemoveSupported(pRad), false, ME, "LINK_REMOVE is not supported");
 -
 -    char primIface[128] = {0};
--    wld_ap_hostapd_getCfgInterface(pAP, primIface, sizeof(primIface));
+-    wld_ap_hostapd_getRunIface(pAP, primIface, sizeof(primIface));
 -    T_AccessPoint* pPrimAP = wld_vap_from_name(primIface);
--    ASSERTI_FALSE((pPrimAP == NULL) || (pAP == pPrimAP), false,
+-    ASSERTI_FALSE((pPrimAP == NULL) || (pAP == pPrimAP) || (pPrimAP->pSSID == NULL), false,
 -                  ME, "No distinct primary AP found, nothing to do");
 -    ASSERTI_TRUE(isBitSetLongArray(pPrimAP->fsm.FSM_BitActionArray, FSM_BW, GEN_FSM_MOD_MLD), false,
 -                 ME, "%s: Primary link doesn't require any configuration", pPrimAP->alias);
@@ -632,9 +632,11 @@ Signed-off-by: Nikhil Gurram <nikhgurr@qti.qualcomm.com>
   *
   * @param pAP  Pointer to the access point (MLO link) to remove
   * @param pRad Pointer to the radio owning the access point
-@@ -780,23 +1096,17 @@
-  * @return true  when link removal completes successfully or scheduling is done
-  *         false when waiting for primary link removal to complete
+  *
+- * @return true  when link removal completes successfully or scheduling is done
+- *         false when waiting for primary link removal to complete
++ * @return true  when link removal completes successfully
++ *         false when the attempt failed and is retained for retry
   *
 - * @note On failure, schedules SECDMN_ACTION_OK_NEED_RE_ADD for full re-add
 + * @note On failure, retains this REMOVE_LINK action for retry.
@@ -642,10 +644,11 @@ Signed-off-by: Nikhil Gurram <nikhgurr@qti.qualcomm.com>
  static bool s_removeMloLink(T_AccessPoint* pAP, T_Radio* pRad) {
      ASSERTS_NOT_NULL(pAP, true, ME, "NULL");
      ASSERTS_NOT_NULL(pRad, true, ME, "NULL");
+-    bool ret = true;
 -    if(s_tryRemovePrimLinkFirst(pAP, pRad)) {
--        pRad->fsmRad.timeout_msec = pRad->beaconPeriod * pRad->mLReconfigurationCount + 300;
 -        /** Waiting for primary link removal to complete */
--        return false;
+-        ret = false;
+-        goto exit;
 -    }
 -
      SAH_TRACEZ_INFO(ME, "%s: removing MLO link", pAP->alias);
@@ -658,8 +661,20 @@ Signed-off-by: Nikhil Gurram <nikhgurr@qti.qualcomm.com>
 +        pRad->fsmRad.timeout_msec = 1000;
 +        return false;
      }
- 
      SAH_TRACEZ_INFO(ME, "%s: MLO link remove command sent successfully", pAP->alias);
+ 
+-exit:
+     /**
+      * Link is removed after N beacon frames.
+      * Set timeout to wait for link removal completion before re-adding BSS.
+      * Calculation: beaconPeriod (typically 100ms) * pRad->mLReconfigurationCount + BSS_REMOVAL_DELAY_MS
+      */
+     pRad->fsmRad.timeout_msec = pRad->beaconPeriod * pRad->mLReconfigurationCount + BSS_REMOVAL_DELAY_MS;
+-    return ret;
++    return true;
+ }
+ 
+ /**
 @@ -875,6 +1185,219 @@
      return true;
  }
@@ -880,7 +895,7 @@ Signed-off-by: Nikhil Gurram <nikhgurr@qti.qualcomm.com>
  /**
   * @brief Removes an AP link or BSS from a running hostapd instance
   *
-@@ -895,16 +1418,59 @@
+@@ -1539,20 +1539,65 @@
      ASSERTS_TRUE(wifiGen_hapd_isRunning(pRad), true, ME, "%s: hostapd stopped", pRad->Name);
      ASSERTW_FALSE(wld_secDmn_isGrpRestarting(pRad->hostapd), true, ME,
                    "%s: hostapd group is restarting, skipping link remove", pAP->alias);
@@ -898,30 +913,33 @@ Signed-off-by: Nikhil Gurram <nikhgurr@qti.qualcomm.com>
 +    }
      ASSERTS_TRUE(wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface), true, ME,
                   "%s: wpaCtrl disconnected", pAP->alias);
+     ASSERTI_TRUE(wld_wpaCtrlInterface_checkConnectionPath(pAP->wpaCtrlInterface), true,
+                  ME, "%s: wpaCtrl sock removed", pAP->alias);
  
+-    uint32_t nLinks = s_getNrActiveAPMLDLinks(pAP);
 +    if(s_isUnsafeMbssidRemoval(pAP, pRad)) {
 +        SAH_TRACEZ_ERROR(ME, "%s: refuse removal of MBSSID transmitter used by other MLDs", pAP->alias);
 +        pRad->fsmRad.timeout_msec = 1000;
 +        return false;
 +    }
 +
-     uint32_t nLinks = 0;
++    uint32_t nLinks = 0;
      bool isRemoveLinkSupported = s_isLinkRemoveSupported(pRad);
--    bool isMultiLink = (wld_ap_hostapd_getNumMldLinks(pAP, &nLinks) >= SWL_RC_OK) && (nLinks >= 2);
--
--    /** nLinks >= 2 && LINK_REMOVE is supported */
 +    if(!swl_rc_isOk(wld_ap_hostapd_getNumMldLinks(pAP, &nLinks))) {
 +        pRad->fsmRad.timeout_msec = 500;
 +        return false;
 +    }
-+    bool isMultiLink = (nLinks >= 2);
+     bool isMultiLink = IS_MLO(nLinks);
+ 
 +    /* Runtime membership wins over the destination WLD group's link count. */
+     /** AP has partner links && LINK_REMOVE is supported */
      if(isRemoveLinkSupported && isMultiLink) {
          return s_removeMloLink(pAP, pRad);
-+    }
+     }
+ 
 +    bool isConfiguredMlo = (pAP->pSSID != NULL) &&
-+                          (pAP->pSSID->pMldLink != NULL) &&
-+                          (wld_mld_countNeighLinks(pAP->pSSID->pMldLink) > 1);
++                           (pAP->pSSID->pMldLink != NULL) &&
++                           (wld_mld_countNeighLinks(pAP->pSSID->pMldLink) > 1);
 +
 +    if(isRemoveLinkSupported && isConfiguredMlo) {
 +        /* Preserve the original hostapd MLD anchor before primary-link
@@ -934,15 +952,16 @@ Signed-off-by: Nikhil Gurram <nikhgurr@qti.qualcomm.com>
 +        return s_removeLastMloLink(pAP, pRad);
 +    }
 +
-+    /** nLinks >= 2 && LINK_REMOVE is supported */
 +    /* The configured MLD may still contain this link while hostapd has
-+     * already detached it as a standalone one-link BSS.  Do not issue
++     * already detached it as a standalone one-link BSS. Do not issue
 +     * LINK_REMOVE in that state; hostapd accepts it only for a real MLD. */
 +    if(isRemoveLinkSupported && isConfiguredMlo && !isMultiLink) {
 +        return s_removeDetachedMloLink(pAP, pRad);
-     }
- 
-     /** nLinks >=2 && LINK_REMOVE is not supported */
++    }
++
+     /** AP has partner links && LINK_REMOVE is not supported */
+     if(!isRemoveLinkSupported && isMultiLink) {
+         SAH_TRACEZ_INFO(ME, "%s: MLO link remove not supported, scheduling re-add config", pAP->alias);
 @@ -1402,6 +1968,8 @@
       * configuration is re-applied via s_doAddLink().  Without this,
       * the AP VAP comes up as a standalone interface (no MLD link) when
@@ -1136,31 +1155,20 @@ Signed-off-by: Nikhil Gurram <nikhgurr@qti.qualcomm.com>
                  continue;
 --- a/src/nl80211/wld_hostapd_ap_api.c
 +++ b/src/nl80211/wld_hostapd_ap_api.c
-@@ -1742,8 +1742,26 @@
-     wld_wpaCtrlInterface_t* pgIface = wld_secDmn_getGlobalCtrlIface(pRad->hostapd);
-     ASSERT_NOT_NULL(pgIface, SWL_RC_ERROR, ME, "%s: hostapd has no global iface ready", pRad->Name);
- 
--    SAH_TRACEZ_INFO(ME, "%s: removing bss config", pAP->alias);
--    swl_rc_ne rc = wld_wpaCtrl_sendCmdFmtCheckResponse(pgIface, "OK", "REMOVE %s", pAP->alias);
+@@ -1824,7 +1824,16 @@
+         rc = wld_ap_hostapd_getRunIface(pAP, tgtIface, sizeof(tgtIface));
+         ASSERT_TRUE(swl_rc_isOk(rc), rc, ME, "%s: fail to get running iface name (wpactl sk(%s)) rc(%d)", ifname, skname, rc);
+     }
+-    rc = wld_wpaCtrl_sendCmdFmtCheckResponse(pgIface, WLD_WPACTRL_REPLY_OK, "REMOVE %s", tgtIface);
 +    /* MLDUnit and the configured primary may already have changed. Address
 +     * the running BSS by its actual interface and link ID, not its WLD alias.
 +     * An unqualified REMOVE can remove a different link of the same MLD. */
-+    char runIface[128] = {0};
 +    int32_t linkId = NO_LINK_ID;
-+    swl_rc_ne rc;
-+    if(wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface)) {
-+        rc = wld_ap_hostapd_getRunIface(pAP, runIface, sizeof(runIface));
-+        ASSERT_TRUE(swl_rc_isOk(rc) && !swl_str_isEmpty(runIface), SWL_RC_ERROR,
-+                    ME, "%s: cannot identify runtime BSS for removal", pAP->alias);
-+        rc = wld_ap_hostapd_getMldLinkId(pAP, &linkId);
-+        ASSERT_TRUE(swl_rc_isOk(rc) || (pAP->pSSID == NULL) || (pAP->pSSID->pMldLink == NULL),
-+                    SWL_RC_ERROR, ME, "%s: cannot identify runtime MLD link for removal", pAP->alias);
-+    }
++    wld_ap_hostapd_getMldLinkId(pAP, &linkId);
 +    if(linkId >= 0) {
-+        rc = wld_wpaCtrl_sendCmdFmtCheckResponse(pgIface, "OK", "REMOVE %s %d", runIface, linkId);
++        rc = wld_wpaCtrl_sendCmdFmtCheckResponse(pgIface, WLD_WPACTRL_REPLY_OK, "REMOVE %s %d", tgtIface, linkId);
 +    } else {
-+        rc = wld_wpaCtrl_sendCmdFmtCheckResponse(pgIface, "OK", "REMOVE %s",
-+                                               swl_str_isEmpty(runIface) ? pAP->alias : runIface);
++        rc = wld_wpaCtrl_sendCmdFmtCheckResponse(pgIface, WLD_WPACTRL_REPLY_OK, "REMOVE %s", tgtIface);
 +    }
      ASSERT_TRUE(swl_rc_isOk(rc), rc, ME, "%s: fail to remove bss", pAP->alias);
  

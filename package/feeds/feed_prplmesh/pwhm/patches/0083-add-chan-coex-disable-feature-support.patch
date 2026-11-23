@@ -17,14 +17,14 @@ diff --git a/include/wld/wld.h b/include/wld/wld.h
 index f7f8e3d..da74e29 100644
 --- a/include/wld/wld.h
 +++ b/include/wld/wld.h
-@@ -1753,6 +1753,7 @@ struct WLD_RADIO {
-    bool radarUpdatingDisabledSubChannels;                       /* True while radar path is updating DisabledSubChannels DM */
-    bool pendingUserPuncturingReapply;                           /* True when a re-apply CSA for user puncturing is pending (deferred until current CSA completes) */
-    bool cbsEventUpdating;                                       /* True when CBS event callback is updating CBS.Enable DM — skip wpa_ctrl command */
-+   uint8_t chanCoexDisable;                                     /* QCA_WLAN_VENDOR_RADIO_PARAM_CHAN_COEX_DISABLE bitmask (0=all enabled) */
- };
+@@ -1824,6 +1824,7 @@
+     bool radarUpdatingDisabledSubChannels;                       /* True while radar path is updating DisabledSubChannels DM */
+     bool pendingUserPuncturingReapply;                           /* True when a re-apply CSA for user puncturing is pending (deferred until current CSA completes) */
+     bool cbsEventUpdating;                                       /* True when CBS event callback is updating CBS.Enable DM — skip wpa_ctrl command */
++    uint8_t chanCoexDisable;                                     /* QCA_WLAN_VENDOR_RADIO_PARAM_CHAN_COEX_DISABLE bitmask (0=all enabled) */
  
- typedef struct {
+     wld_sensing_exchangeTypes_m supportedSensingExchangeTypes; /* supported sensing exchange types */
+     char supportedSensingDataTypes[DATA_TYPE_MAX_LEN];         /* supported sensing data types */
 diff --git a/include/wld/wld_rad_nl80211.h b/include/wld/wld_rad_nl80211.h
 index 9aea976..6c6afb9 100644
 --- a/include/wld/wld_rad_nl80211.h

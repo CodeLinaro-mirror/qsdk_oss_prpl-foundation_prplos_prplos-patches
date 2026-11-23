@@ -4,36 +4,29 @@ Date: Wed, 18 Jun 2026 11:00:00 +0530
 Subject: [PATCH] pwhm: Fix WiFi.Radio.{i}.ExtensionChannel setter
 
 Signed-off-by: Harini Pavithra Elangovan <helangov@qti.qualcomm.com>
+
+NOTE (major-upgrade port, 2026-11-17): Original hunk #1 (replacing the
+standalone s_setExtensionChannel_pwf() setter) is dropped for this port.
+That standalone per-param handler no longer exists in pwhm-v7.31.11 --
+ExtensionChannel is now handled natively via the grouped param handler
+s_setChannelSpec() (registered through SWLA_DM_PARAMGRP_HDLR alongside
+Channel/OperatingChannelBandwidth/AutoBandwidthSelectMode/OperatingStandards),
+which already converts the new ExtensionChannel value, updates
+pR->extensionChannel, and drives a full channel-change sync -- a superset
+of what this patch's hunk #1 intended to add to the old standalone setter.
+Hunk #2 (syncData_OBJ2Radio) is kept, re-anchored to the real context in
+this base, since that bulk-sync path does not natively pick up
+ExtensionChannel otherwise.
 ---
- src/wld_radio.c | 22 ++++++++++++++++++++++
- 1 file changed, 22 insertions(+), 5 deletions(-)
+ src/wld_radio.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
 
 --- a/src/wld_radio.c
 +++ b/src/wld_radio.c
-@@ -711,6 +711,15 @@ static void s_setObssCoexistenceEnable_pwf(void* priv _UNUSED, amxd_object_t* o
--static void s_setExtensionChannel_pwf(void* priv _UNUSED, amxd_object_t* object, amxd_param_t* param _UNUSED, const amxc_var_t* const newValue) {
--    T_Radio* pR = wld_rad_fromObj(object);
--    ASSERT_NOT_NULL(pR, , ME, "NULL");
--    const char* valStr = amxc_var_constcast(cstring_t, newValue);
--    SAH_TRACEZ_INFO(ME, "%s: set ExtensionChannel %s", pR->Name, valStr);
--}
-+static void s_setExtensionChannel_pwf(void* priv _UNUSED, amxd_object_t* object, amxd_param_t* param _UNUSED, const amxc_var_t* const newValue) {
-+    SAH_TRACEZ_IN(ME);
-+    T_Radio* pR = wld_rad_fromObj(object);
-+    ASSERT_NOT_NULL(pR, , ME, "NULL");
-+    const char* valStr = amxc_var_constcast(cstring_t, newValue);
-+    SAH_TRACEZ_INFO(ME, "%s: set ExtensionChannel %s", pR->Name, valStr);
-+    wld_channel_extensionPos_e extChan = swl_conv_charToEnum(valStr, Rad_SupCExt,
-+                                                              SWL_ARRAY_SIZE(Rad_SupCExt),
-+                                                              WLD_CHANNEL_EXTENTION_POS_AUTO);
-+    ASSERTI_NOT_EQUALS(pR->extensionChannel, extChan, , ME, "%s: same ExtensionChannel %s",
-+                       pR->Name, valStr);
-+    pR->extensionChannel = extChan;
-+    wld_rad_doSync(pR);
-+    SAH_TRACEZ_OUT(ME);
-+}
-@@ -2368,1 +2368,10 @@ static void syncData_OBJ2Radio(amxd_object_t* object, T_Radio* pR, int set) {
-         guardInt = NULL;
+@@ -2366,6 +2366,17 @@ static void syncData_OBJ2Radio(amxd_object_t* object, T_Radio* pR, int set) {
+             commit = true;
+         }
+ 
 +        char* extChanStr = amxd_object_get_cstring_t(object, "ExtensionChannel", NULL);
 +        if(extChanStr && !swl_str_nmatches(Rad_SupCExt[pR->extensionChannel], extChanStr,
 +                                           strlen(Rad_SupCExt[pR->extensionChannel]))) {
@@ -44,3 +37,7 @@ Signed-off-by: Harini Pavithra Elangovan <helangov@qti.qualcomm.com>
 +        }
 +        free(extChanStr);
 +        extChanStr = NULL;
++
+         char* operatingStandardsFormatStr = amxd_object_get_cstring_t(object, "OperatingStandardsFormat", NULL);
+         pR->operatingStandardsFormat = swl_radStd_charToFormat(operatingStandardsFormatStr);
+         free(operatingStandardsFormatStr);

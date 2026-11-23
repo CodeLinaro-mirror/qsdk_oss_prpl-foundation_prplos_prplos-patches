@@ -169,10 +169,12 @@ Signed-off-by: Nikhil Gurram <nikhgurr@qti.qualcomm.com>
      pSource->hostapdRebuildPending = true;
      swl_str_copy(pSource->hostapdAnchorIface, sizeof(pSource->hostapdAnchorIface), pAP->alias);
  
-@@ -1433,12 +1514,6 @@
+@@ -1503,30 +1503,37 @@
      ASSERTS_TRUE(wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface), true, ME,
                   "%s: wpaCtrl disconnected", pAP->alias);
- 
+     ASSERTI_TRUE(wld_wpaCtrlInterface_checkConnectionPath(pAP->wpaCtrlInterface), true,
+                  ME, "%s: wpaCtrl sock removed", pAP->alias);
+
 -    if(s_isUnsafeMbssidRemoval(pAP, pRad)) {
 -        SAH_TRACEZ_ERROR(ME, "%s: refuse removal of MBSSID transmitter used by other MLDs", pAP->alias);
 -        pRad->fsmRad.timeout_msec = 1000;
@@ -181,11 +183,18 @@ Signed-off-by: Nikhil Gurram <nikhgurr@qti.qualcomm.com>
 -
      uint32_t nLinks = 0;
      bool isRemoveLinkSupported = s_isLinkRemoveSupported(pRad);
-     if(!swl_rc_isOk(wld_ap_hostapd_getNumMldLinks(pAP, &nLinks))) {
-@@ -1446,6 +1521,20 @@
-         return false;
+     /* wpaCtrl readiness is already asserted above: a failed/absent "num_links"
+      * STATUS reply here means this BSS is not currently running as a live
+      * multi-link group (hostapd only reports num_links for an active MLD),
+      * not a transient communication error. Treat it as 0 links instead of
+      * retrying forever on a condition that will never change on its own. */
+     swl_rc_ne nLinksRc = wld_ap_hostapd_getNumMldLinks(pAP, &nLinks);
+     if(!swl_rc_isOk(nLinksRc)) {
+         SAH_TRACEZ_WARNING(ME, "%s: getNumMldLinks unavailable (rc=%d), assuming not multi-link",
+                            pAP->alias, nLinksRc);
+         nLinks = 0;
      }
-     bool isMultiLink = (nLinks >= 2);
+     bool isMultiLink = IS_MLO(nLinks);
 +    if(isMultiLink && wld_rad_hasMbssidAds(pRad) && s_isLinkRemoveSupported(pRad) &&
 +       (pAP->pSSID != NULL) && (pAP->pSSID->pMldLink != NULL)) {
 +        /* Recheck even when bss[0] names another AP: it may have been demoted. */
@@ -199,8 +208,9 @@ Signed-off-by: Nikhil Gurram <nikhgurr@qti.qualcomm.com>
 +    }
 +    pAP->fsm.retryCount = 0;
 +    pAP->fsm.FSM_Error = 0;
-+
+
      /* Runtime membership wins over the destination WLD group's link count. */
+     /** AP has partner links && LINK_REMOVE is supported */
      if(isRemoveLinkSupported && isMultiLink) {
          return s_removeMloLink(pAP, pRad);
 --- a/src/nl80211/wld_hostapd_ap_api.c

@@ -17,15 +17,17 @@ diff --git a/include/wld/wld.h b/include/wld/wld.h
 index 7523103..7b704d2 100644
 --- a/include/wld/wld.h
 +++ b/include/wld/wld.h
-@@ -1743,6 +1743,10 @@ struct WLD_RADIO {
-     uint8_t mLReconfigurationCount;                         /** Number of beacons with ML Reconfiguration IE before link removal */
+@@ -1815,6 +1815,10 @@
+     uint8_t mLReconfigurationCount;                            /** Number of beacons with ML Reconfiguration IE before link removal */
      bool discardAwgnEvent;                                  /* When true, add discard_6g_awgn_event=1 to hostapd config (6GHz only) */
      bool useRuPunctureDfs;                                  /* When true, add use_ru_puncture_dfs=1 to hostapd config (11be only) */
-+   swl_channel_t userPuncturedSubchannels[SWL_BW_CHANNELS_MAX]; /* User-punctured sub-channels (set by user, not by radar) */
-+   uint32_t nrUserPuncturedSubChannels;                         /* Nr of user-punctured sub channels */
-+   bool radarUpdatingDisabledSubChannels;                       /* True while radar path is updating DisabledSubChannels DM */
-+   bool pendingUserPuncturingReapply;                           /* True when a re-apply CSA for user puncturing is pending (deferred until current CSA completes) */
- };
++    swl_channel_t userPuncturedSubchannels[SWL_BW_CHANNELS_MAX]; /* User-punctured sub-channels (set by user, not by radar) */
++    uint32_t nrUserPuncturedSubChannels;                         /* Nr of user-punctured sub channels */
++    bool radarUpdatingDisabledSubChannels;                       /* True while radar path is updating DisabledSubChannels DM */
++    bool pendingUserPuncturingReapply;                           /* True when a re-apply CSA for user puncturing is pending (deferred until current CSA completes) */
+ 
+     wld_sensing_exchangeTypes_m supportedSensingExchangeTypes; /* supported sensing exchange types */
+     char supportedSensingDataTypes[DATA_TYPE_MAX_LEN];         /* supported sensing data types */
  
  typedef struct {
 diff --git a/include/wld/wld_chanmgt.h b/include/wld/wld_chanmgt.h
