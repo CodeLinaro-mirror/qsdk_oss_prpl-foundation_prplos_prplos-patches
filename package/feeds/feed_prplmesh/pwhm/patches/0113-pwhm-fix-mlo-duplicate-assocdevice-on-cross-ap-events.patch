@@ -1,0 +1,331 @@
+From: Deepak Kumar <deepaku@qti.qualcomm.com>
+Date: Thu, 26 Nov 2026 00:00:00 +0530
+Subject: [PATCH] pwhm: fix MLO duplicate/stale AssociatedDevice across AP
+ events
+
+In a multi-link (MLO) WDS backhaul setup, each affiliated link of the same
+MLD station is reported through its own AccessPoint/VAP instance. Several
+independent event-handler paths (AP-STA-CONNECTED, WDS-STA-INTERFACE-ADDED,
+Reassociation Request) each resolved or created the station's
+AssociatedDevice ad hoc, with no shared, consistent cross-AP lookup. This
+caused the datamodel to fall out of sync with the kernel/driver MLO link
+state: one AP's AssociatedDevice reports Active=1 with an empty
+WdsInterfaceName and 0 affiliated STAs (a stale/incomplete entry), while
+another AP's entry owns the WDS interface but undercounts the actual
+number of affiliated links versus what "iw dev" reports.
+
+Three fixes combined:
+
+1. wifiGen_eventHandlers.c: add a shared static helper
+   s_findOrCreateAssocDeviceAcrossAp() that first looks up an existing
+   AssociatedDevice on the local AP, then falls back to an Active match on
+   any other AP for the same MAC before creating a new one. Both
+   s_apStationConnectedEvt() and s_wdsCreatedEvt() now call this helper
+   instead of duplicating (and, for s_apStationConnectedEvt(), omitting)
+   this cross-AP dedup logic, so a station already known under one AP/link
+   is reused rather than creating a second, duplicate AssociatedDevice.
+   s_apStationConnectedEvt() no longer bails out when the resolved device
+   is already authenticated: it now refreshes stats and (re)activates the
+   affiliated-link entry for this AP, so a secondary link's own CONNECTED
+   event is reflected in the datamodel instead of being dropped.
+
+2. wld_assocdev.c: wld_ad_getOrAddAffiliatedSta() now always (re)syncs an
+   affiliated STA's pAP/linkId/active state on lookup, not only on first
+   creation, so a refreshed association on a given AP keeps the entry
+   pinned to its current link instead of leaving it stale from a previous
+   partial event.
+
+   Two new helpers support the MLO main-link switch case:
+   - wld_ad_reassignMainLinkDevice() moves a T_AssociatedDevice between two
+     APs' AssociatedDevice arrays (and resets its datamodel object so it is
+     recreated under the new AP), used when a Reassociation Request shows
+     the MLD's anchor/primary link has moved to a different AP.
+   - wld_ad_cleanupRemovedAfStaLinks() deactivates affiliated-link entries
+     that are no longer present in a fresh reassociation's EHT/MLO IEs, so
+     stale links do not keep inflating ActiveNumberOfAffiliatedSta.
+
+3. wifiGen_eventHandlers.c: s_reassocReqCb() now parses the Reassociation
+   Request's EHT/MLO IEs up front to resolve the MLD MAC, calls
+   wld_ad_reassignMainLinkDevice() when the station's AssociatedDevice
+   currently anchors on a different AP than the one receiving this frame,
+   and calls wld_ad_cleanupRemovedAfStaLinks() afterwards to drop any
+   affiliated link no longer reported.
+
+Together these keep a single AssociatedDevice per MLD station, correctly
+anchored and with its WdsInterfaceName/ActiveNumberOfAffiliatedSta kept in
+sync with the actual kernel/driver MLO link set, instead of splitting the
+state across multiple AccessPoint instances.
+
+Signed-off-by: Deepak Kumar <deepaku@qti.qualcomm.com>
+---
+ include/wld/wld_assocdev.h         |   2 +
+ src/Plugin/wifiGen_eventHandlers.c |  71 ++++++++++++++++++-----
+ src/wld_assocdev.c                 |  74 +++++++++++++++++++++---
+ 3 files changed, 130 insertions(+), 17 deletions(-)
+
+--- a/include/wld/wld_assocdev.h
++++ b/include/wld/wld_assocdev.h
+@@ -119,6 +119,8 @@
+ void wld_ad_deactivateAfSta(T_AssociatedDevice* pAD, wld_affiliatedSta_t* afSta);
+ uint32_t wld_ad_getNrActiveAffiliatedSta(T_AssociatedDevice* pAD);
+ void wld_ad_deactivateAllAfSta(T_AssociatedDevice* pAD);
++void wld_ad_reassignMainLinkDevice(T_AssociatedDevice* pAD, T_AccessPoint* pFromAP, T_AccessPoint* pToAP);
++void wld_ad_cleanupRemovedAfStaLinks(T_AssociatedDevice* pAD, swl_wirelessDevice_infoElements_t* pWirelessDevIE);
+
+ void wld_ad_deauthWithReason(T_AccessPoint* pAP, T_AssociatedDevice* pAD, swl_IEEE80211deauthReason_ne deauthReason);
+ void wld_ad_add_sec_failure(T_AccessPoint* pAP, T_AssociatedDevice* pAD);
+--- a/src/Plugin/wifiGen_eventHandlers.c
++++ b/src/Plugin/wifiGen_eventHandlers.c
+@@ -1854,6 +1854,30 @@
+
+ static void s_syncStaAssocInfo(T_AccessPoint* pAP, T_AssociatedDevice* pAD);
+
++/* Find an existing AssociatedDevice for macAddress anywhere across the radio's
++ * APs (an MLD STA may already be known under a different AP/link than pAP),
++ * falling back to creating a new one under pAP only when none is found.
++ * Only reuses a cross-AP match when it is Active, to avoid pulling in a
++ * stale/leftover entry from an unrelated AP. */
++static T_AssociatedDevice* s_findOrCreateAssocDeviceAcrossAp(T_AccessPoint* pAP, swl_macBin_t* macAddress) {
++    T_AssociatedDevice* pAD = wld_vap_find_asociatedDevice(pAP, macAddress);
++    if(pAD == NULL) {
++        T_AccessPoint* pOwnerAP = wld_ad_getAssociatedApByMac(macAddress);
++        if((pOwnerAP != NULL) && (pOwnerAP != pAP)) {
++            T_AssociatedDevice* pExistingAD = wld_vap_find_asociatedDevice(pOwnerAP, macAddress);
++            if((pExistingAD != NULL) && pExistingAD->Active) {
++                SAH_TRACEZ_INFO(ME, "%s: station " MAC_PRINT_FMT " already associated via %s, reusing its device",
++                                pAP->alias, MAC_PRINT_ARG(macAddress->bMac), pOwnerAP->alias);
++                pAD = pExistingAD;
++            }
++        }
++    }
++    if(pAD == NULL) {
++        pAD = wld_vap_findOrCreateAssociatedDevice(pAP, macAddress);
++    }
++    return pAD;
++}
++
+ static void s_apStationConnectedEvt(void* pRef, char* ifName, swl_macBin_t* macAddress) {
+     T_AccessPoint* pAP = (T_AccessPoint*) pRef;
+     ASSERT_NOT_NULL(pAP, , ME, "NULL");
+@@ -1861,10 +1885,22 @@
+
+     SAH_TRACEZ_INFO(ME, "%s: connecting station "MAC_PRINT_FMT, pAP->alias, MAC_PRINT_ARG(macAddress->bMac));
+
+-    T_AssociatedDevice* pAD = wld_vap_findOrCreateAssociatedDevice(pAP, macAddress);
++    T_AssociatedDevice* pAD = s_findOrCreateAssocDeviceAcrossAp(pAP, macAddress);
+     ASSERT_NOT_NULL(pAD, , ME, "%s: Failure to create associated device "MAC_PRINT_FMT, pAP->alias, MAC_PRINT_ARG(macAddress->bMac));
+
+-    ASSERTI_FALSE(pAD->AuthenticationState, , ME, "%s : already auth %s", pAP->name, pAD->Name);
++    if(pAD->AuthenticationState) {
++        /* already-authenticated MLD STA reporting another affiliated link on
++         * this AP (e.g. a secondary link's own CONNECTED event): refresh
++         * stats and (re)activate its affiliated-link entry here instead of
++         * bailing out and leaving this AP's view of the station stale */
++        pAP->pFA->mfn_wvap_get_single_station_stats(pAD);
++        wld_affiliatedSta_t* afSta = wld_ad_getOrAddAffiliatedSta(pAD, pAP);
++        if((afSta != NULL) && !afSta->active) {
++            wld_ad_activateAfSta(pAD, afSta);
++        }
++        s_syncStaAssocInfo(pAP, pAD);
++        return;
++    }
+     pAP->pFA->mfn_wvap_get_single_station_stats(pAD);
+
+     wld_ad_add_connection_success(pAP, pAD);
+@@ -1908,14 +1944,10 @@
+      * e.g. when the station associates on one radio/VAP (AP-STA-CONNECTED on
+      * AccessPoint.5/wlan1.2) while the WDS link is reported on another VAP
+      * (WDS-STA-INTERFACE-ADDED on AccessPoint.4/wlan2.2), as happens in
+-     * multi-radio WDS backhaul setups. Reuse that existing device instead of
+-     * creating a second, empty one under pRef - else WdsInterfaceName (and
+-     * getLastAssocReq data) end up split across two AccessPoint instances for
+-     * the same physical station.
+-     * Check pRef's own station list first (unchanged, typical single-radio
+-     * flow) and only fall back to the global by-mac lookup when the match is
+-     * already Active, to avoid reintroducing the old WPS issue where a stale
+-     * leftover pAD from an unrelated AP got pulled in. */
++     * multi-radio WDS backhaul setups. s_findOrCreateAssocDeviceAcrossAp()
++     * reuses that existing device instead of creating a second, empty one
++     * under pRef - else WdsInterfaceName (and getLastAssocReq data) end up
++     * split across two AccessPoint instances for the same physical station. */
+     T_AccessPoint* pAP = (T_AccessPoint*) pRef;
+     ASSERT_NOT_NULL(pAP, , ME, "NULL");
+     ASSERT_NOT_NULL(ifName, , ME, "NULL");
+@@ -1923,21 +1955,7 @@
+     SAH_TRACEZ_INFO(ME, "%s: connecting WDS station " MAC_PRINT_FMT " to intf %s", pAP->alias,
+                     MAC_PRINT_ARG(macAddress->bMac), wdsIntfName);
+
+-    T_AssociatedDevice* pAD = wld_vap_find_asociatedDevice(pAP, macAddress);
+-    if(pAD == NULL) {
+-        T_AccessPoint* pOwnerAP = wld_ad_getAssociatedApByMac(macAddress);
+-        if((pOwnerAP != NULL) && (pOwnerAP != pAP)) {
+-            T_AssociatedDevice* pExistingAD = wld_vap_find_asociatedDevice(pOwnerAP, macAddress);
+-            if((pExistingAD != NULL) && pExistingAD->Active) {
+-                SAH_TRACEZ_INFO(ME, "%s: WDS station " MAC_PRINT_FMT " already associated via %s, reusing its device",
+-                                pAP->alias, MAC_PRINT_ARG(macAddress->bMac), pOwnerAP->alias);
+-                pAD = pExistingAD;
+-            }
+-        }
+-    }
+-    if(pAD == NULL) {
+-        pAD = wld_vap_findOrCreateAssociatedDevice(pAP, macAddress);
+-    }
++    T_AssociatedDevice* pAD = s_findOrCreateAssocDeviceAcrossAp(pAP, macAddress);
+     ASSERT_NOT_NULL(pAD, , ME, "%s: Failure to create associated device "MAC_PRINT_FMT, pAP->alias, MAC_PRINT_ARG(macAddress->bMac));
+
+     pAD->Active = true;
+@@ -2207,8 +2225,41 @@
+ static void s_reassocReqCb(void* userData, swl_80211_mgmtFrame_t* frame, size_t frameLen, swl_80211_reassocReqFrameBody_t* reassocReq, size_t reassocReqDataLen) {
+     T_AccessPoint* pAP = (T_AccessPoint*) userData;
+     ASSERT_NOT_NULL(pAP, , ME, "NULL");
++    ASSERT_NOT_NULL(pAP->pRadio, , ME, "NULL");
++    ASSERT_NOT_NULL(frame, , ME, "NULL");
+     ASSERT_NOT_NULL(reassocReq, , ME, "NULL");
++
++    /* A (Re)Association Request is sent by the non-AP MLD on what becomes its
++     * anchor/primary link. If this station's AssociatedDevice currently
++     * anchors on a *different* AP, move it here first so the lookup inside
++     * s_commonAssocReqCb() finds and reuses it instead of creating a second,
++     * duplicate AssociatedDevice under pAP. */
++    swl_wirelessDevice_infoElements_t wirelessDevIE;
++    swl_parsingArgs_t parsingArgs = {
++        .seenOnChanspec = swl_chanspec_fromDm(pAP->pRadio->channel, pAP->pRadio->runningChannelBandwidth, pAP->pRadio->operatingFrequencyBand),
++    };
++    swl_80211_parseInfoElementsBuffer(&wirelessDevIE, &parsingArgs, reassocReqDataLen, reassocReq->data);
++    swl_macBin_t* mac = swl_mac_binIsNull(&wirelessDevIE.ehtMldMacAddress) ? &frame->transmitter : &wirelessDevIE.ehtMldMacAddress;
++
++    T_AccessPoint* pOwnerAP = wld_ad_getAssociatedApByMac(mac);
++    if((pOwnerAP != NULL) && (pOwnerAP != pAP)) {
++        T_AssociatedDevice* pOwnedAD = wld_vap_find_asociatedDevice(pOwnerAP, mac);
++        if((pOwnedAD != NULL) && pOwnedAD->Active) {
++            SAH_TRACEZ_INFO(ME, "%s: MLO main link switch for "MAC_PRINT_FMT", moving AssociatedDevice from %s",
++                            pAP->alias, MAC_PRINT_ARG(mac->bMac), pOwnerAP->alias);
++            wld_ad_reassignMainLinkDevice(pOwnedAD, pOwnerAP, pAP);
++        }
++    }
++
+     s_commonAssocReqCb(pAP, frame, frameLen, reassocReq->data, reassocReqDataLen);
++
++    /* Deactivate any affiliated link no longer reported in this fresh
++     * reassociation's EHT IEs, so stale links left over from a previous MLO
++     * link set don't keep inflating ActiveNumberOfAffiliatedSta. */
++    T_AssociatedDevice* pAD = wld_vap_find_asociatedDevice(pAP, mac);
++    if(pAD != NULL) {
++        wld_ad_cleanupRemovedAfStaLinks(pAD, &wirelessDevIE);
++    }
+ }
+
+ static void s_btmQueryCb(void* userData, swl_80211_mgmtFrame_t* frame, size_t frameLen _UNUSED, swl_80211_wnmActionBTMQueryFrameBody_t* btmQuery, size_t btmQueryDataLen _UNUSED) {
+--- a/src/wld_assocdev.c
++++ b/src/wld_assocdev.c
+@@ -1634,20 +1634,23 @@
+     ASSERT_NOT_NULL(affiliatedAp, NULL, ME, "NULL");
+
+     wld_affiliatedSta_t* afSta = wld_ad_getAffiliatedSta(pAD, affiliatedAp);
+-    if(afSta != NULL) {
+-        return afSta;
+-    }
++    if(afSta == NULL) {
++        if(pAD->operatingStandard < SWL_RADSTD_BE) {
++            SAH_TRACEZ_WARNING(ME, "%s@%s Adding AfSta to non-11be sta", pAD->Name, affiliatedAp->name);
++        }
+
+-    if(pAD->operatingStandard < SWL_RADSTD_BE) {
+-        SAH_TRACEZ_WARNING(ME, "%s@%s Adding AfSta to non-11be sta", pAD->Name, affiliatedAp->name);
+-    }
++        afSta = calloc(1, sizeof(wld_affiliatedSta_t));
++        ASSERT_NOT_NULL(afSta, NULL, ME, "NO MEM");
+
+-    afSta = calloc(1, sizeof(wld_affiliatedSta_t));
+-    ASSERT_NOT_NULL(afSta, NULL, ME, "NO MEM");
++        amxc_llist_append(&pAD->affiliatedStaList, &afSta->it);
++    }
+
++    /* always (re)sync pAP/linkId on lookup, so a refreshed assoc/reassoc on
++     * this AP keeps the afSta entry pinned to its current link, even if it
++     * was created earlier via a stale/partial event path */
+     afSta->pAP = affiliatedAp;
+-
+-    amxc_llist_append(&pAD->affiliatedStaList, &afSta->it);
++    afSta->linkId = wld_ssid_getMLDLinkID(affiliatedAp->pSSID);
++    afSta->active = true;
+
+     return afSta;
+ }
+@@ -1722,6 +1725,76 @@
+     }
+ }
+
++/**
++ * Move pAD's T_AssociatedDevice ownership from pFromAP to pToAP, used when a
++ * Reassociation Request shows the MLD's main/anchor link has switched to a
++ * different affiliated AP, so the station keeps a single AssociatedDevice
++ * instance instead of a second, orphaned one being created under pToAP.
++ */
++void wld_ad_reassignMainLinkDevice(T_AssociatedDevice* pAD, T_AccessPoint* pFromAP, T_AccessPoint* pToAP) {
++    ASSERT_NOT_NULL(pAD, , ME, "NULL");
++    ASSERT_NOT_NULL(pFromAP, , ME, "NULL");
++    ASSERT_NOT_NULL(pToAP, , ME, "NULL");
++    ASSERTS_NOT_EQUALS(pFromAP, pToAP, , ME, "same AP");
++
++    int index = wld_ad_getIndex(pFromAP, pAD);
++    ASSERTI_TRUE(index >= 0, , ME, "%s: not found on %s", pAD->Name, pFromAP->alias);
++    ASSERT_TRUE(pToAP->AssociatedDeviceNumberOfEntries < MAXNROF_STAENTRY, , ME,
++               "%s: %s is full, cannot take over main link", pAD->Name, pToAP->alias);
++
++    SAH_TRACEZ_INFO(ME, "%s: reassign main link from %s to %s", pAD->Name, pFromAP->alias, pToAP->alias);
++
++    /* keep the previous main-link AP tracked as a (deactivated) affiliated
++     * link, instead of just dropping it when the MLD's anchor link moves */
++    wld_affiliatedSta_t* pAfStaOnOldAP = wld_ad_getOrAddAffiliatedSta(pAD, pFromAP);
++    if((pAfStaOnOldAP != NULL) && pAfStaOnOldAP->active) {
++        wld_ad_deactivateAfSta(pAD, pAfStaOnOldAP);
++    }
++
++    /* move the AssociatedDevice pointer itself from pFromAP's array to
++     * pToAP's, instead of destroying/recreating it, so stats/history/ExtMod
++     * data survive the MLO main-link switch */
++    for(int i = index; i < (pFromAP->AssociatedDeviceNumberOfEntries - 1); i++) {
++        pFromAP->AssociatedDevice[i] = pFromAP->AssociatedDevice[i + 1];
++    }
++    pFromAP->AssociatedDevice[pFromAP->AssociatedDeviceNumberOfEntries - 1] = NULL;
++    pFromAP->AssociatedDeviceNumberOfEntries--;
++
++    pToAP->AssociatedDevice[pToAP->AssociatedDeviceNumberOfEntries] = pAD;
++    pToAP->AssociatedDeviceNumberOfEntries++;
++
++    /* pAD->object was parented under pFromAP's datamodel instance: drop it
++     * so the next sync (wld_ad_getOrCreateObject/wld_vap_sync_device)
++     * recreates it under pToAP, matching the new
++     * AccessPoint.{i}.AssociatedDevice.{j} path */
++    pAD->object = NULL;
++}
++
++/**
++ * Deactivate affiliated-link entries that are no longer reported in a fresh
++ * Reassociation Request's EHT/MLO IEs, so stale links do not keep inflating
++ * ActiveNumberOfAffiliatedSta after the MLD drops or relocates a link.
++ */
++void wld_ad_cleanupRemovedAfStaLinks(T_AssociatedDevice* pAD, swl_wirelessDevice_infoElements_t* pWirelessDevIE) {
++    ASSERT_NOT_NULL(pAD, , ME, "NULL");
++    ASSERT_NOT_NULL(pWirelessDevIE, , ME, "NULL");
++
++    amxc_llist_for_each(it, &pAD->affiliatedStaList) {
++        wld_affiliatedSta_t* afSta = amxc_llist_it_get_data(it, wld_affiliatedSta_t, it);
++        if(!afSta->active) {
++            continue;
++        }
++        bool stillReported = (afSta->linkId < SWL_ARRAY_SIZE(pWirelessDevIE->ehtLinksMacAddress)) &&
++            SWL_BIT_IS_SET(pWirelessDevIE->ehtLinksMask, afSta->linkId) &&
++            swl_mac_binMatches(&afSta->mac, &pWirelessDevIE->ehtLinksMacAddress[afSta->linkId]);
++        if(!stillReported) {
++            SAH_TRACEZ_INFO(ME, "%s: afSta @ %s no longer reported in reassoc IEs, deactivating",
++                            pAD->Name, afSta->pAP ? afSta->pAP->alias : "?");
++            wld_ad_deactivateAfSta(pAD, afSta);
++        }
++    }
++}
++
+ /**
+  * Reset all FastReconnectTypes.*.Count of AssociationCount to 0
+  */

@@ -1,0 +1,91 @@
+From: Deepak Kumar <deepaku@qti.qualcomm.com>
+Date: Wed, 25 Nov 2026 00:00:00 +0530
+Subject: [PATCH] pwhm: avoid unneeded radio toggle on vap add and wpa_supplicant
+ restart on ep enable
+
+- wifiGen_rad_addVapExt() unconditionally toggled the whole radio
+  (disable/enable) around every new VAP creation, even when no mbss
+  base-MAC shift was actually required. The radio disable/enable
+  implicitly tears down and recreates every existing AP/EP on that
+  radio, which breaks active backhaul/WPS associations whenever a
+  fronthaul VAP is added. s_checkAndProcessMbssBMacChange() now
+  reports whether a base-MAC shift actually happened, and the radio
+  toggle is only performed when it did.
+
+- s_checkEpDependency() unconditionally issued a hard
+  STOP+rewrite+START of wpa_supplicant whenever GEN_FSM_ENABLE_EP was
+  set, even if wpa_supplicant was already running on that EndPoint
+  (e.g. following the above radio enable/disable cascade during a
+  sibling VAP add). This killed and restarted wpa_supplicant mid WPS
+  negotiation, wiping the in-progress/learned configuration from the
+  wpa_supplicant config file. Now GEN_FSM_UPDATE_WPASUPP (live
+  reconfiguration) is used instead when wpa_supplicant is already
+  running, and only GEN_FSM_START_WPASUPP (full stop/rewrite/start)
+  is used when it is not.
+
+Signed-off-by: Deepak Kumar <deepaku@qti.qualcomm.com>
+---
+--- a/src/Plugin/wifiGen_radIfMgt.c	2026-11-25 00:00:00.000000000 +0530
++++ b/src/Plugin/wifiGen_radIfMgt.c	2026-11-25 00:05:00.000000000 +0530
+@@ -249,9 +249,9 @@
+     }
+ }
+
+-static void s_checkAndProcessMbssBMacChange(T_Radio* pRad, uint32_t apMacIndex) {
+-    ASSERTS_NOT_NULL(pRad, , ME, "NULL");
+-    ASSERTS_TRUE(apMacIndex > 0, , ME, "no mbss baseMac shift for primary bss");
++static bool s_checkAndProcessMbssBMacChange(T_Radio* pRad, uint32_t apMacIndex) {
++    ASSERTS_NOT_NULL(pRad, false, ME, "NULL");
++    ASSERTS_TRUE(apMacIndex > 0, false, ME, "no mbss baseMac shift for primary bss");
+     swl_macBin_t prevMbssMacAddr = pRad->mbssBaseMACAddr;
+     bool changed = wld_rad_macCfg_updateRadBaseMac(pRad);
+     changed |= wld_rad_macCfg_shiftMbssIfNotEnoughVaps(pRad, apMacIndex);
+@@ -282,6 +282,7 @@
+         SAH_TRACEZ_WARNING(ME, "%s: applying neigh vap/ep interfaces after mbss mac shift ", pRad->Name);
+         s_applyAllMacs(pRad);
+     }
++    return changed;
+ }
+
+ int wifiGen_rad_addVapExt(T_Radio* pRad, T_AccessPoint* pAP) {
+@@ -302,10 +303,11 @@
+     ASSERT_TRUE(s_getNewVapIfaceName(pRad, pAP->pSSID, apIfIndex, vapIfname, sizeof(vapIfname)), SWL_RC_ERROR,
+                 ME, "%s: fail to get new vap %s iface name", pRad->Name, pAP->name);
+
+-    pRad->pFA->mfn_wrad_enable(pRad, 0, SET | DIRECT);
+-
+     //check need for updating base mac when adding next interface
+-    s_checkAndProcessMbssBMacChange(pRad, apMacIndex);
++    bool baseMacChanged = s_checkAndProcessMbssBMacChange(pRad, apMacIndex);
++    if(baseMacChanged) {
++        pRad->pFA->mfn_wrad_enable(pRad, 0, SET | DIRECT);
++    }
+
+     // retrieve interface name and update pAP->alias
+     s_updateVapIfaceName(pRad, pAP, vapIfname);
+@@ -319,7 +321,9 @@
+     /* Set network address! */
+     wifiGen_vap_setBssid(pAP);
+
+-    pRad->pFA->mfn_wrad_enable(pRad, pRad->enable, SET);
++    if(baseMacChanged) {
++        pRad->pFA->mfn_wrad_enable(pRad, pRad->enable, SET);
++    }
+
+     SAH_TRACEZ_INFO(ME, "%s: created interface %s (%s) netdevIdx %d - ifIdx %u macIdx %u",
+                     pRad->Name, pAP->name, pAP->alias, pAP->index, apIfIndex, apMacIndex);
+--- a/src/Plugin/wifiGen_fsm.c	2026-11-25 00:00:00.000000000 +0530
++++ b/src/Plugin/wifiGen_fsm.c	2026-11-25 00:05:00.000000000 +0530
+@@ -3315,7 +3315,11 @@
+         }
+     }
+     if(isBitSetLongArray(pEP->fsm.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_ENABLE_EP)) {
+-        setBitLongArray(pEP->fsm.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_START_WPASUPP);
++        if(!wifiGen_wpaSupp_isRunning(pEP)) {
++            setBitLongArray(pEP->fsm.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_START_WPASUPP);
++        } else {
++            setBitLongArray(pEP->fsm.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_UPDATE_WPASUPP);
++        }
+     }
+     if(isBitSetLongArray(pEP->fsm.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_START_WPASUPP)) {
+         clearBitLongArray(pEP->fsm.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_UPDATE_WPASUPP);
