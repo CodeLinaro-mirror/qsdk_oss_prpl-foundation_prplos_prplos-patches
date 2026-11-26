@@ -28,10 +28,14 @@ Signed-off-by: Kartheek E <karte@qti.qualcomm.com>
 diff --git a/odl/wld_accesspoint.odl b/odl/wld_accesspoint.odl
 --- a/odl/wld_accesspoint.odl
 +++ b/odl/wld_accesspoint.odl
-@@ -654,11 +654,15 @@
+@@ -620,13 +620,17 @@
+ 			/**
+ 			 * Add/modify/remove QoS Management Descriptor (MSCS/SCS).
  			 * @param qmid: QOS management id
- 			 * @param MACAddress: BSTA/associated STA MAC address used as bsta_mac in SCS_CONFIGURE
- 			 * @param Descriptor: SCS/MSCS descriptor (hex string)
+-			 * @param MACAddress: MAC address of the client
+-			 * @param desc: Descriptor (hex or string)
++			 * @param MACAddress: BSTA/associated STA MAC address used as bsta_mac in SCS_CONFIGURE
++			 * @param Descriptor: SCS/MSCS descriptor (hex string)
 +			 * @param bstaMacAddress: optional bSTA MAC address to use as the AP-side MAC in SCS_CONFIGURE. Defaults to this AP's own BSSID when omitted.
 +			 * @param DedicatedQueueIntent: optional hostapd dedicated_queue intent (bool). Defaults to true when omitted.
  			 */
@@ -44,7 +48,7 @@ diff --git a/odl/wld_accesspoint.odl b/odl/wld_accesspoint.odl
 +				%in bool DedicatedQueueIntent);
  
  			/**
- 			 * Retrieve SCS context from hostapd for a station.
+ 			 * Set SCS disallow list.
 diff --git a/include/wld/wld.h b/include/wld/wld.h
 --- a/include/wld/wld.h
 +++ b/include/wld/wld.h

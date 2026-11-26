@@ -114,7 +114,7 @@ index cc60c92..20ca65d 100644
 +                        * Controls whether the radio marks subchannels via QCA vendor commands.
 +                        */
 +                       %persistent bool SubChannelMarkingEnable {
-+                               on action write call _wld_chanmgt_setSubChannelMarking_pwf;
++                               on action write call wld_chanmgt_setSubChannelMarking_pwf;
 +                               default true;
 +                       }
 +                       /**

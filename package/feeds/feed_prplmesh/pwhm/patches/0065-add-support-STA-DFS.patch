@@ -268,7 +268,7 @@ Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
 +		 */
  		%persistent uint32 CSwOpts {
  			on action validate call check_maximum 127;
-+			on action write call _wld_radio_setConf_ocf;
++			on action write call wld_radio_setConf_ocf;
  			default 0;
  		}
  
