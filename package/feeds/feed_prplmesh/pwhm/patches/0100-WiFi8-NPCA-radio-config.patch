@@ -37,11 +37,12 @@ diff --git a/include/wld/wld_radio.h b/include/wld/wld_radio.h
 index 9782b18..135753e 100644
 --- a/include/wld/wld_radio.h
 +++ b/include/wld/wld_radio.h
-@@ -256,6 +256,7 @@ bool wld_rad_hasUsableApMld(T_Radio* pRad, uint32_t minNLinks);
+@@ -258,6 +258,7 @@ bool wld_rad_hasUsableApMld(T_Radio* pRad, uint32_t minNLinks);
  swl_rc_ne wld_rad_resetApMldLinks(T_Radio* pRad);
  bool wld_rad_is11beUsable(T_Radio* pRad);
  bool wld_rad_is11bnUsable(T_Radio* pRad);
 +bool wld_rad_isNPCAConfigSupported(T_Radio* pRad);
+ bool wld_rad_hasIntfEnableSyncMissing(T_Radio* pRad);
  
  /**
   * @Brief Returns true when a valid SSID.MLDUnits is required in order

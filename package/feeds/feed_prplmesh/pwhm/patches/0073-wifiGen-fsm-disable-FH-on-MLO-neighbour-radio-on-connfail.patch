@@ -15,11 +15,11 @@ Signed-off-by: Abhi Teja Cholleti <acholleti@qti.qualcomm.com>
 ---
 --- a/src/Plugin/wifiGen_fsm.c
 +++ b/src/Plugin/wifiGen_fsm.c
-@@ -1999,7 +1999,27 @@
+@@ -2223,7 +2223,27 @@
          SAH_TRACEZ_WARNING(ME, "%s: disable fronthaul to allow wpa_supplicant to connect on chspec %s to %s",
                             pEP->Name, swl_typeChanspecExt_toBuf32(chanSpec).buf,
                             swl_typeMacBin_toBuf32Ref(bssid).buf);
--        s_disableFronthaul(pRad);
+-        pRad->pFA->mfn_wrad_stopFronthaul(pRad);
 +        /* Also disable fronthaul on each MLO neighbour radio so none of them
 +         * block the wpa_supplicant connection attempt on this radio. */
 +        T_SSID* pSSID = pEP->pSSID;
@@ -37,9 +37,9 @@ Signed-off-by: Abhi Teja Cholleti <acholleti@qti.qualcomm.com>
 +            }
 +        }
 +        if(!pNgRad || (pNgRad == pRad)) {
-+            s_disableFronthaul(pRad);
++            pRad->pFA->mfn_wrad_stopFronthaul(pRad);
 +        } else {
-+            s_disableFronthaul(pNgRad);
++            pNgRad->pFA->mfn_wrad_stopFronthaul(pNgRad);
 +        }
      }
  }

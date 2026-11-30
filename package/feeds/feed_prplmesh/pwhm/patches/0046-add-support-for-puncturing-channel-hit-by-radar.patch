@@ -19,17 +19,16 @@ Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
  7 files changed, 309 insertions(+), 6 deletions(-)
 
 diff --git a/include/wld/wld.h b/include/wld/wld.h
-index 8238bc6..bdc87f9 100644
 --- a/include/wld/wld.h
 +++ b/include/wld/wld.h
-@@ -1742,6 +1742,7 @@ struct WLD_RADIO {
-     uint32_t nrDisabledSubChannels;                         /* Nr of disabled sub channels */
-     uint8_t mLReconfigurationCount;                         /** Number of beacons with ML Reconfiguration IE before link removal */
+@@ -1814,6 +1814,7 @@
+     uint32_t nrDisabledSubChannels;                            /* Nr of disabled sub channels */
+     uint8_t mLReconfigurationCount;                            /** Number of beacons with ML Reconfiguration IE before link removal */
      bool discardAwgnEvent;                                  /* When true, add discard_6g_awgn_event=1 to hostapd config (6GHz only) */
 +    bool useRuPunctureDfs;                                  /* When true, add use_ru_puncture_dfs=1 to hostapd config (11be only) */
- };
  
- typedef struct {
+     wld_sensing_exchangeTypes_m supportedSensingExchangeTypes; /* supported sensing exchange types */
+     char supportedSensingDataTypes[DATA_TYPE_MAX_LEN];         /* supported sensing data types */
 diff --git a/include/wld/wld_radio.h b/include/wld/wld_radio.h
 index c55a40a..14a37ce 100644
 --- a/include/wld/wld_radio.h
@@ -97,7 +96,7 @@ diff --git a/src/Plugin/wifiGen_eventHandlers.c b/src/Plugin/wifiGen_eventHandle
 index df3a04c..e8f03c5 100644
 --- a/src/Plugin/wifiGen_eventHandlers.c
 +++ b/src/Plugin/wifiGen_eventHandlers.c
-@@ -332,6 +332,23 @@ static void s_chanSwitchCb(void* userData, char* ifName _UNUSED, swl_chanspec_t*
+@@ -378,6 +378,23 @@
          pRad->obssCoexistenceActive = true;
      }
  
@@ -108,8 +107,8 @@ index df3a04c..e8f03c5 100644
 +     * the old punctBitmap we compare against).
 +     *
 +     * Two cases handled:
-+     *   - Radar punctures a sub-channel: bitmap increases → DisabledSubChannels updated
-+     *   - NOP finishes, hostapd auto-unpunctures: bitmap clears → DisabledSubChannels cleared
++     *   - Radar punctures a sub-channel: bitmap increases -> DisabledSubChannels updated
++     *   - NOP finishes, hostapd auto-unpunctures: bitmap clears -> DisabledSubChannels cleared
 +     */
 +    if(pRad->useRuPunctureDfs &&
 +       (chanSpec->punctBitmap != wld_chanmgt_getCurChspec(pRad).punctBitmap)) {
@@ -118,10 +117,10 @@ index df3a04c..e8f03c5 100644
 +        wld_rad_updateDisabledSubChannelsFromPunctBitmap(pRad, chanSpec);
 +    }
 +
-     wld_channelChangeReason_e reason = pRad->targetChanspec.reason;
-     T_EndPoint* pEP = wld_vep_from_name(ifName);
+     wld_channelChangeReason_e reason = s_getLastAppliedChanReason(pRad);
      if(pEP != NULL) {
-@@ -462,6 +479,35 @@ static void s_dfsCacStartedCb(void* userData, char* ifName, swl_chanspec_t* chan
+         reason = CHAN_REASON_EP_MOVE;
+@@ -597,6 +614,34 @@
      SAH_TRACEZ_WARNING(ME, "%s: CAC started on channel %d for %d sec", ifName, chanSpec->channel, cac_time);
      T_Radio* pRad = (T_Radio*) userData;
      ASSERT_NOT_NULL(pRad, , ME, "NULL");
@@ -133,11 +132,11 @@ index df3a04c..e8f03c5 100644
 +     * 1. Radar detected on current operating channel: hostapd starts a brief
 +     *    internal CAC before aborting it and puncturing the sub-channel.
 +     *    In this case the CAC channel IS the current operating channel.
-+     *    → Skip: pwhm must NOT transition to FG_CAC; hostapd manages internally.
++     *    -> Skip: pwhm must NOT transition to FG_CAC; hostapd manages internally.
 +     *
-+     * 2. Moving to a new DFS channel (non-DFS→DFS, bandwidth increase, etc.):
++     * 2. Moving to a new DFS channel (non-DFS->DFS, bandwidth increase, etc.):
 +     *    The CAC channel is DIFFERENT from the current operating channel.
-+     *    → Proceed: normal CAC must run so the new channel is properly cleared.
++     *    -> Proceed: normal CAC must run so the new channel is properly cleared.
 +     *
 +     * Use swl_channel_isInChanspec() to distinguish the two cases.
 +     */
@@ -150,11 +149,10 @@ index df3a04c..e8f03c5 100644
 +            return;
 +        }
 +        SAH_TRACEZ_INFO(ME, "%s: UseRuPunctureDfs enabled but CAC channel %d != current channel %d "
-+                        "- proceeding with normal CAC (non-DFS→DFS or BW increase)",
++                        "- proceeding with normal CAC (non-DFS->DFS or BW increase)",
 +                        ifName, chanSpec->channel, curChspec.channel);
 +    }
-+
-     wld_channelChangeReason_e reason = pRad->targetChanspec.reason;
+     wld_channelChangeReason_e reason = s_getLastAppliedChanReason(pRad);
      if(wld_channel_is_radar_detected(pRad->currentChanspec.chanspec)) {
          reason = CHAN_REASON_DFS;
 @@ -515,13 +561,65 @@ static void s_dfsCacExpiredCb(void* userData, char* ifName, swl_chanspec_t* chan

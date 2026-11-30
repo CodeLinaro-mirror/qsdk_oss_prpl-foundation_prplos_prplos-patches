@@ -25,7 +25,7 @@ Signed-off-by: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
 
 --- a/src/nl80211/wld_nl80211_core.c
 +++ b/src/nl80211/wld_nl80211_core.c
-@@ -511,6 +511,14 @@
+@@ -513,6 +513,14 @@
          if(errId == EOPNOTSUPP) {
              //special error code when detecting unsupported command at execution time
              rc = SWL_RC_NOT_AVAILABLE;
@@ -37,9 +37,9 @@ Signed-off-by: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
 +             * succeed, so do not report this as a hard/permanent error.
 +             */
 +            rc = SWL_RC_NOT_AVAILABLE;
-         }
-     }
-     return s_updateRequest(pReq, nlh, rc);
+         } else if(errId == ENOENT) {
+             //special error code when requested entry is not found
+             rc = SWL_RC_NOT_FOUND;
 @@ -1029,15 +1037,18 @@
   *       Uses REQUEST_SYNC_TIMEOUT as the request timeout duration.
   *       Polls using select() to wait for replies.

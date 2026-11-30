@@ -1,0 +1,307 @@
+
+From: Anjitha Nattayikkal <anattayi@qti.qualcomm.com>
+Subject: [PATCH] tr181-mqtt: support selectable hex payload encoding
+
+Extend Publish with an optional PayloadEncoding input. Omitted or Text keeps
+the existing string behavior; Hex decodes the Payload string before
+publishing. Add a per-subscription PayloadEncoding setting for OnMessage!,
+defaulting to Text. In Hex mode, Payload contains compact hex. The event
+includes PayloadEncoding and the original byte length so consumers can
+interpret Payload unambiguously.
+
+Signed-off-by: Anjitha Nattayikkal <anattayi@qti.qualcomm.com>
+---
+ odl/tr181-mqtt_definition.odl |  16
+ src/dm_mqtt_events.c          |  50 ++++++++++++++++++++++++++++++++++++++++-
+ src/dm_client_methods.c       |  95 +++++++++++++++++++++++++++++++++++++++++-
+ 3 files changed, 170 insertions(+), 6 deletions(-)
+
+diff --git a/odl/tr181-mqtt_definition.odl b/odl/tr181-mqtt_definition.odl
+--- a/odl/tr181-mqtt_definition.odl
++++ b/odl/tr181-mqtt_definition.odl
+@@ -165,10 +165,12 @@
+              * @param Payload     (in)  The payload of the message.
++             * @param PayloadEncoding (in, optional) Text (default) or compact Hex.
+              */
+-            %protected void Publish(%in %mandatory %strict string Topic, 
++            %protected void Publish(%in %mandatory %strict string Topic,
+                                     %in uint32 QoS,
+                                     %in bool Retain,
+-                                    %in %mandatory %strict string Payload);
++                                    %in %mandatory %strict string Payload,
++                                    %in %strict string PayloadEncoding);
+ 
+             /**
+                 Creates a unix domain listen socket for the MQTT Client where a service can connect to.
+                 After connecting the service can use it to send IMTP messages to the MQTT client. If the
+@@ -236,1 +238,9 @@
++                /**
++                 * Controls the representation of Payload in OnMessage!.
++                 * Text preserves the existing string behavior; Hex returns compact lowercase hexadecimal.
++                 */
++                %persistent string PayloadEncoding {
++                    default "Text";
++                    on action validate call check_enum ["Text", "Hex"];
++                }
+                 /**
+@@ -243,4 +253,6 @@
+                 event "OnMessage!" {
+                     string Topic;
+                     string Payload;
++                    uint32 PayloadLen;
++                    string PayloadEncoding;
+                 }
+diff --git a/src/dm_mqtt_events.c b/src/dm_mqtt_events.c
+--- a/src/dm_mqtt_events.c
++++ b/src/dm_mqtt_events.c
+@@ -53,6 +53,7 @@
+ #include <stdlib.h>
+ #include <stdio.h>
+ #include <string.h>
++#include <stdint.h>
+ 
+ #include <imtp/imtp_message.h>
+ #include <imtp/imtp_connection.h>
+@@ -75,3 +76,26 @@
+ #define DM_ONMESSAGE_EVENT "OnMessage!"
+ 
++static char* mqtt_encode_hex_payload(const void* payload, size_t payload_len) {
++    static const char digits[] = "0123456789abcdef";
++    const unsigned char* bytes = payload;
++    char* encoded = NULL;
++
++    if(((payload_len > 0) && (bytes == NULL)) ||
++       (payload_len > ((SIZE_MAX - 1u) / 2u))) {
++        return NULL;
++    }
++
++    encoded = malloc((payload_len * 2u) + 1u);
++    if(encoded == NULL) {
++        return NULL;
++    }
++
++    for(size_t i = 0; i < payload_len; i++) {
++        encoded[(i * 2u)] = digits[(bytes[i] >> 4) & 0x0Fu];
++        encoded[(i * 2u) + 1u] = digits[bytes[i] & 0x0Fu];
++    }
++    encoded[payload_len * 2u] = '\0';
++    return encoded;
++}
++
+ static int mqtt_subscription_exists(mqtt_con_t* con, char* topic) {
+@@ -311,26 +335,64 @@
+ static void mqtt_client_subscription_emit_event(amxd_object_t* sub,
+                                                 mqtt_item_t* item,
+                                                 const char* topic) {
+     char* payload_str = NULL;
++    const char* payload_encoding = "Text";
++    size_t payload_len = 0;
+     amxc_var_t notification_params;
++    amxc_var_t encoding_var;
+ 
+     amxc_var_init(&notification_params);
++    amxc_var_init(&encoding_var);
+     amxc_var_set_type(&notification_params, AMXC_VAR_ID_HTABLE);
+ 
+     when_null(sub, exit);
+     when_null(item, exit);
+     when_null(topic, exit);
+ 
+-    payload_str = (char*) calloc(1, item->payloadlen + 1);
+-    memcpy(payload_str, item->payload, item->payloadlen);
++    if(item->payloadlen < 0) {
++        SAH_TRACEZ_ERROR(ME, "Invalid MQTT payload length %d", item->payloadlen);
++        goto exit;
++    }
++    payload_len = (size_t) item->payloadlen;
++    amxd_object_get_param(sub, "PayloadEncoding", &encoding_var);
++    if(amxc_var_type_of(&encoding_var) == AMXC_VAR_ID_CSTRING) {
++        payload_encoding = amxc_var_constcast(cstring_t, &encoding_var);
++    }
++    if(payload_encoding == NULL) {
++        payload_encoding = "Text";
++    }
++
++    if(strcmp(payload_encoding, "Hex") == 0) {
++        payload_str = mqtt_encode_hex_payload(item->payload, payload_len);
++        if(payload_str == NULL) {
++            SAH_TRACEZ_ERROR(ME, "Failed to hex-encode MQTT payload length=%zu", payload_len);
++            goto exit;
++        }
++    } else if(strcmp(payload_encoding, "Text") == 0) {
++        payload_str = (char*) calloc(1, payload_len + 1u);
++        if(payload_str == NULL) {
++            SAH_TRACEZ_ERROR(ME, "Failed to allocate MQTT text payload");
++            goto exit;
++        }
++        if(payload_len > 0) {
++            memcpy(payload_str, item->payload, payload_len);
++        }
++    } else {
++        SAH_TRACEZ_ERROR(ME, "Unsupported subscription PayloadEncoding [%s]",
++                         payload_encoding);
++        goto exit;
++    }
+ 
+     amxc_var_add_key(cstring_t, &notification_params, "Topic", topic);
+     amxc_var_add_key(cstring_t, &notification_params, "Payload", payload_str);
++    amxc_var_add_key(uint32_t, &notification_params, "PayloadLen", (uint32_t) payload_len);
++    amxc_var_add_key(cstring_t, &notification_params, "PayloadEncoding", payload_encoding);
+ 
+     SAH_TRACEZ_INFO(ME, "Emitting [%s] event for topic [%s] sub [%s]", DM_ONMESSAGE_EVENT, topic, amxd_object_get_name(sub, AMXD_OBJECT_NAMED));
+     amxd_object_emit_signal(sub, DM_ONMESSAGE_EVENT, &notification_params);
+ 
+ exit:
+     free(payload_str);
++    amxc_var_clean(&encoding_var);
+     amxc_var_clean(&notification_params);
+ }
+
+diff --git a/src/dm_client_methods.c b/src/dm_client_methods.c
+--- a/src/dm_client_methods.c
++++ b/src/dm_client_methods.c
+@@ -55,10 +55,17 @@
+ #define _DEFAULT_SOURCE
+ 
+ #include <stdlib.h>
++#include <limits.h>
++#include <stdint.h>
+ #include <string.h>
+ #include <errno.h>
+ #include <unistd.h>
+ 
++static int mqtt_hex_nibble(unsigned char c);
++static int mqtt_decode_hex_payload(const char* hex,
++                                  unsigned char** payload,
++                                  int* payload_len);
++
+ #include <debug/sahtrace.h>
+ 
+ #include "mqtt.h"
+@@ -121,4 +128,57 @@
+     return retval;
+ }
+ 
++static int mqtt_hex_nibble(unsigned char c) {
++    if((c >= '0') && (c <= '9')) {
++        return c - '0';
++    }
++    if((c >= 'a') && (c <= 'f')) {
++        return c - 'a' + 10;
++    }
++    if((c >= 'A') && (c <= 'F')) {
++        return c - 'A' + 10;
++    }
++    return -1;
++}
++
++/* Returns 0 on success, -1 for invalid hex, and -2 on allocation failure. */
++static int mqtt_decode_hex_payload(const char* hex,
++                                   unsigned char** payload,
++                                   int* payload_len) {
++    size_t hex_len = 0;
++    size_t i = 0;
++    size_t decoded_len = 0;
++    unsigned char* decoded = NULL;
++
++    if((hex == NULL) || (payload == NULL) || (payload_len == NULL)) {
++        return -1;
++    }
++
++    hex_len = strlen(hex);
++    decoded_len = hex_len / 2;
++    if(((hex_len % 2) != 0) || (decoded_len > INT_MAX)) {
++        return -1;
++    }
++
++    decoded = malloc(decoded_len == 0 ? 1 : decoded_len);
++    if(decoded == NULL) {
++        return -2;
++    }
++
++    for(i = 0; i < hex_len; i += 2) {
++        int high = mqtt_hex_nibble((unsigned char) hex[i]);
++        int low = mqtt_hex_nibble((unsigned char) hex[i + 1]);
++
++        if((high < 0) || (low < 0)) {
++            free(decoded);
++            return -1;
++        }
++        decoded[i / 2] = (unsigned char) ((high << 4) | low);
++    }
++
++    *payload = decoded;
++    *payload_len = (int) decoded_len;
++    return 0;
++}
++
+ amxd_status_t _Client_Publish(amxd_object_t* object,
+@@ -129,6 +189,11 @@
+     amxd_status_t retval = amxd_status_unknown_error;
+     mqtt_client_t* client = NULL;
+     const char* topic = NULL;
+     const char* payload = NULL;
++    const char* payload_encoding = NULL;
++    unsigned char* decoded_payload = NULL;
++    const void* publish_payload = NULL;
++    size_t text_payload_len = 0;
++    int payload_len = 0;
+     uint32_t qos = 0;
+     bool retain = false;
+@@ -140,15 +205,44 @@
+ 
+     topic = GET_CHAR(args, "Topic");
+     payload = GET_CHAR(args, "Payload");
++    payload_encoding = GET_CHAR(args, "PayloadEncoding");
+     qos = GET_UINT32(args, "QoS");
+     retain = GET_BOOL(args, "Retain");
+ 
++    if((topic == NULL) || (payload == NULL)) {
++        retval = amxd_status_invalid_value;
++        goto exit;
++    }
++
++    if((payload_encoding == NULL) || (strcmp(payload_encoding, "Text") == 0)) {
++        text_payload_len = strlen(payload);
++        if(text_payload_len > INT_MAX) {
++            retval = amxd_status_invalid_value;
++            goto exit;
++        }
++        payload_len = (int) text_payload_len;
++        publish_payload = payload;
++    } else if(strcmp(payload_encoding, "Hex") == 0) {
++        int decode_rc = mqtt_decode_hex_payload(payload, &decoded_payload,
++                                                &payload_len);
++        if(decode_rc != 0) {
++            SAH_TRACEZ_ERROR(ME, "Publish received invalid hex or could not decode payload");
++            retval = (decode_rc == -1) ? amxd_status_invalid_value : amxd_status_unknown_error;
++            goto exit;
++        }
++        publish_payload = decoded_payload;
++    } else {
++        SAH_TRACEZ_ERROR(ME, "Unsupported PayloadEncoding [%s]", payload_encoding);
++        retval = amxd_status_invalid_value;
++        goto exit;
++    }
++
+     SAH_TRACEZ_INFO(ME, "publishing to [%s] with qos=%d and retain=%s", topic, qos, (retain ? "true" : "false"));
+     retval = mqtt_publish(client->con,
+                           &msg_id,
+                           topic,
+-                          strlen(payload),
+-                          payload,
++                          payload_len,
++                          publish_payload,
+                           qos,
+                           retain,
+                           NULL);
+@@ -161,6 +255,7 @@
+     retval = amxd_status_ok;
+     }
+ 
+ exit:
++    free(decoded_payload);
+     return retval;
+ }
+-- 
+2.43.0

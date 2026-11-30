@@ -18,7 +18,7 @@ Index: pwhm-v7.14.11/include/wld/wld.h
 ===================================================================
 --- pwhm-v7.14.11.orig/include/wld/wld.h
 +++ pwhm-v7.14.11/include/wld/wld.h
-@@ -1985,6 +1985,18 @@ struct S_ACCESSPOINT {
+@@ -1985,8 +1985,20 @@ struct S_ACCESSPOINT {
      wld_extMod_dataList_t extDataList;        /* list of extention data for non-chipset vendor modules */
      amxc_llist_t llIntfWds;                   /* list of wds interface related to this VAP (wld_wds_intf_t) */
      wld_mldCfg_t mldCfg;                      /* MLD config options */
@@ -34,6 +34,8 @@ Index: pwhm-v7.14.11/include/wld/wld.h
 +    char supportedRates[128];
 +    char basicRates[128];
 +    char probeResponseRate[128];
+     uint32_t SAQueryRetryTimeout;             /* Time interval in TUs between consecutive SA Query Request retransmissions sent by the Access Point. */
+     uint32_t SAQueryMaxTimeout;               /* Maximum total duration in TUs that the Access Point will wait for a valid SA Query Response from a client */
  };
  
  typedef struct SWL_PACKED {

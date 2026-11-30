@@ -53,10 +53,10 @@ Signed-off-by: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
      T_AccessPoint* pAP = (T_AccessPoint*) pRef;
      ASSERT_NOT_NULL(pAP, , ME, "NULL");
      ASSERT_NOT_NULL(ifName, , ME, "NULL");
-@@ -1916,14 +1924,29 @@
+@@ -1980,10 +1980,26 @@
      SAH_TRACEZ_INFO(ME, "%s: connecting WDS station " MAC_PRINT_FMT " to intf %s", pAP->alias,
                      MAC_PRINT_ARG(macAddress->bMac), wdsIntfName);
-
+ 
 -    T_AssociatedDevice* pAD = wld_vap_findOrCreateAssociatedDevice(pAP, macAddress);
 +    T_AssociatedDevice* pAD = wld_vap_find_asociatedDevice(pAP, macAddress);
 +    if(pAD == NULL) {
@@ -74,14 +74,10 @@ Signed-off-by: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
 +        pAD = wld_vap_findOrCreateAssociatedDevice(pAP, macAddress);
 +    }
      ASSERT_NOT_NULL(pAD, , ME, "%s: Failure to create associated device "MAC_PRINT_FMT, pAP->alias, MAC_PRINT_ARG(macAddress->bMac));
-
+ 
      pAD->Active = true;
-     /* AssociatedDevice should have only one WDS interface.
-      * delete old one, if any is still there */
-     wld_ad_delWdsEntry(pAD);
--    /* and create new one */
-+    /* and create new one, anchored on pAP (the actual owner of the WDS
-+     * interface) even when pAD lives under a different AccessPoint instance */
++    /* anchor the WDS entry on pAP, the actual owner of the WDS interface,
++     * even when pAD lives under a different AccessPoint instance */
      wld_ad_addWdsEntry(pAP, pAD, wdsIntfName);
-
+ 
      pAP->pFA->mfn_wvap_get_single_station_stats(pAD);

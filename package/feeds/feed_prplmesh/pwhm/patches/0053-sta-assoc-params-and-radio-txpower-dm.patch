@@ -88,15 +88,15 @@ Signed-off-by: Jassim Shanavaskhan <jshanava@qti.qualcomm.com>
  static void s_apStationConnectedEvt(void* pRef, char* ifName, swl_macBin_t* macAddress) {
      T_AccessPoint* pAP = (T_AccessPoint*) pRef;
      ASSERT_NOT_NULL(pAP, , ME, "NULL");
-@@ -1191,6 +1193,8 @@
-     pAP->pFA->mfn_wvap_get_single_station_stats(pAD);
+@@ -1460,6 +1460,8 @@
  
-     wld_ad_add_connection_success(pAP, pAD);
-+    /* pAD->object is now created by wld_vap_sync_device inside add_connection_success */
-+    s_syncStaAssocInfo(pAP, pAD);
+     if(firstConnection) {
+         wld_ad_add_connection_success(pAP, pAD);
++        /* pAD->object is now created by wld_vap_sync_device inside add_connection_success */
++        s_syncStaAssocInfo(pAP, pAD);
+     }
  }
  
- static void s_stationEapCompletedEvt(void* pRef, char* ifName, swl_macBin_t* macAddress) {
 @@ -1325,6 +1329,134 @@
      }
  }

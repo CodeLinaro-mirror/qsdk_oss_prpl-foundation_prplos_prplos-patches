@@ -18,10 +18,11 @@ Signed-off-by: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
 ---
 --- a/src/Plugin/wifiGen_eventHandlers.c
 +++ b/src/Plugin/wifiGen_eventHandlers.c
-@@ -1838,21 +1838,27 @@ static void s_wdsCreatedEvt(void* pRef, char* ifName, char* wdsIntfName, swl_ma
+@@ -1880,7 +1880,13 @@
+ }
+ 
  static void s_wdsCreatedEvt(void* pRef, char* ifName, char* wdsIntfName, swl_macBin_t* macAddress) {
 -    T_AccessPoint* pAP = wld_ad_getAssociatedApByMac(macAddress) ? : (T_AccessPoint*) pRef;
--    ASSERT_NOT_NULL(pAP, , ME, "NULL");
 +    /* pRef is the AP whose VAP fired WDS-STA-INTERFACE-ADDED.  Always use it
 +     * for both device lookup and WDS entry creation so that the pAD->object
 +     * that wld_vap_sync_device writes into is anchored under the correct AP DM
@@ -29,22 +30,6 @@ Signed-off-by: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
 +     * pAD from another AP (whose pAD->object points at a different AccessPoint),
 +     * causing WdsInterfaceName to land on the wrong AccessPoint. */
 +    T_AccessPoint* pAP = (T_AccessPoint*) pRef;
-+    ASSERT_NOT_NULL(pAP, , ME, "NULL");
+     ASSERT_NOT_NULL(pAP, , ME, "NULL");
      ASSERT_NOT_NULL(ifName, , ME, "NULL");
-
-     SAH_TRACEZ_INFO(ME, "%s: connecting WDS station " MAC_PRINT_FMT " to intf %s", pAP->alias,
-                     MAC_PRINT_ARG(macAddress->bMac), wdsIntfName);
-
-     T_AssociatedDevice* pAD = wld_vap_findOrCreateAssociatedDevice(pAP, macAddress);
-     ASSERT_NOT_NULL(pAD, , ME, "%s: Failure to create associated device "MAC_PRINT_FMT, pAP->alias, MAC_PRINT_ARG(macAddress->bMac));
-
-     pAD->Active = true;
-     /* AssociatedDevice should have only one WDS interface.
-      * delete old one, if any is still there */
-     wld_ad_delWdsEntry(pAD);
-     /* and create new one */
-     wld_ad_addWdsEntry(pAP, pAD, wdsIntfName);
-
-     pAP->pFA->mfn_wvap_get_single_station_stats(pAD);
-     wld_ad_add_connection_success(pAP, pAD);
- }
+ 

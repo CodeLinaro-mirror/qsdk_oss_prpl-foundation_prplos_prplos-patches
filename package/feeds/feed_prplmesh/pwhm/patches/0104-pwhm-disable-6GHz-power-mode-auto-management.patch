@@ -63,10 +63,10 @@ Signed-off-by: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
      swl_mapChar_init(&vapParams);
 --- a/src/Plugin/wifiGen_eventHandlers.c
 +++ b/src/Plugin/wifiGen_eventHandlers.c
-@@ -536,9 +536,6 @@
+@@ -571,9 +571,6 @@
+         return SWL_RC_DONE;
      }
-     swl_rc_ne rc = wld_chanmgt_reportCurrentChanspec(pRad, *pChanSpec, reason);
-     ASSERTS_FALSE(rc < SWL_RC_OK, , ME, "no changes to be reported");
+     ASSERTS_FALSE(rc < SWL_RC_OK, rc, ME, "no changes to be reported");
 -    if(wld_rad_is_6ghz(pRad)) {
 -        wld_rad_hostapd_set6GHzPowerMode(pRad);
 -    }

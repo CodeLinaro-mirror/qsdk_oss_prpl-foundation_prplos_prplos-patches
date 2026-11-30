@@ -16,31 +16,13 @@ MLO FH VAP lifecycle across bSTA connect/disconnect cycles.
 
 Signed-off-by: Abhi Teja Cholleti <acholleti@qti.qualcomm.com>
 ---
---- a/src/Plugin/wifiGen_fsm.c	2026-10-09 16:00:50.517000200 +0530
-+++ b/src/Plugin/wifiGen_fsm.c	2026-10-09 17:41:58.112841151 +0530
-@@ -1156,6 +1156,8 @@
-     if(s_checkHapdActive(pRad)) {
-         // disable BSSs to allow wpa_supplicant to do scan
-         SAH_TRACEZ_INFO(ME, "%s: disable hostapd ifaces to let wpa_supplicant take the control", pRad->Name);
-+        wld_rad_hostapd_disable(pRad);
-+        wld_rad_resetApMldLinks(pRad);
-         setBitLongArray(pRad->fsmRad.FSM_BitActionArray, FSM_BW, GEN_FSM_DISABLE_HOSTAPD);
-         wld_rad_doCommitIfUnblocked(pRad);
-     }
-@@ -1166,7 +1168,7 @@
-         wld_epConnectionStatus_e connState = EPCS_DISABLED;
-         wld_wpaSupp_ep_getConnState(wld_rad_getEnabledEndpoint(pRad), &connState);
-         if((connState == EPCS_IDLE) || (connState == EPCS_DISABLED) ||
--           (connState == EPCS_CONNECTED) || (connState == EPCS_DISCONNECTED) || (connState == EPCS_PASSIVE)) {
-+           (connState == EPCS_PASSIVE)) {
-             SAH_TRACEZ_INFO(ME, "%s: restore fronthaul chanspec conf", pRad->Name);
-             pRad->pFA->mfn_wrad_setChanspec(pRad, true);
-         }
-@@ -1355,6 +1357,16 @@
+--- a/src/Plugin/wifiGen_fsm.c
++++ b/src/Plugin/wifiGen_fsm.c
+@@ -1409,6 +1409,16 @@
          SAH_TRACEZ_WARNING(ME, "%s: hostapd group is restarting: skip immediate enabling", pRad->Name);
          return true;
      }
-+    if(wld_rad_hasMloSupport(pRad) && s_checkHapdDown(pRad)) {
++    if(wld_rad_hasMloSupport(pRad) && wifiGen_hapd_checkDown(pRad)) {
 +        SAH_TRACEZ_WARNING(ME, "%s: MLO radio FH down before ENABLE: flushing stale MLD link state",
 +                           pRad->Name);
 +        wld_wpaCtrlMngr_t* pMgr = wld_secDmn_getWpaCtrlMgr(pRad->hostapd);
@@ -50,10 +32,10 @@ Signed-off-by: Abhi Teja Cholleti <acholleti@qti.qualcomm.com>
 +        }
 +        wld_rad_resetApMldLinks(pRad);
 +    }
+     wifiGen_hapd_restoreMainIface(pRad);
      wld_rad_hostapd_enable(pRad);
      pRad->fsmRad.timeout_msec = 500;
-     return true;
-@@ -1911,6 +1923,56 @@
+@@ -2034,6 +2044,56 @@
          s_updateAllEpMld(pEP, &epIfInfo);
          wld_bStaMld_update();
      }
@@ -67,7 +49,7 @@ Signed-off-by: Abhi Teja Cholleti <acholleti@qti.qualcomm.com>
 +    {
 +        swl_chanspec_t curChspec = wld_chanmgt_getCurChspec(pRad);
 +        swl_chanspec_t tgtChspec = wld_chanmgt_getTgtChspec(pRad);
-+        if((s_checkHapdDown(pRad) || (pRad->status == RST_DORMANT)) &&
++        if((wifiGen_hapd_checkDown(pRad) || (pRad->status == RST_DORMANT)) &&
 +           ((curChspec.channel == 0) || swl_typeChanspec_equals(curChspec, tgtChspec))) {
 +            SAH_TRACEZ_WARNING(ME, "%s: FH down/dormant and chanspec matches or unconfigured: triggering FH restore",
 +                               pRad->Name);
@@ -90,7 +72,7 @@ Signed-off-by: Abhi Teja Cholleti <acholleti@qti.qualcomm.com>
 +        if(pNgRad) {
 +            swl_chanspec_t ngCur = wld_chanmgt_getCurChspec(pNgRad);
 +            swl_chanspec_t ngTgt = wld_chanmgt_getTgtChspec(pNgRad);
-+            if((s_checkHapdDown(pNgRad) || (pNgRad->status == RST_DORMANT)) &&
++            if((wifiGen_hapd_checkDown(pNgRad) || (pNgRad->status == RST_DORMANT)) &&
 +               ((ngCur.channel == 0) || swl_typeChanspec_equals(ngCur, ngTgt))) {
 +                SAH_TRACEZ_WARNING(ME, "%s: MLO neighbour %s FH down/dormant and chanspec matches: triggering FH restore",
 +                                   pRad->Name, pNgRad->Name);
@@ -107,8 +89,8 @@ Signed-off-by: Abhi Teja Cholleti <acholleti@qti.qualcomm.com>
 +            }
 +        }
 +    }
-     s_delayRestoreFronthaul(pRad);
      s_startRefreshEpChspec(pEP);
+ }
  
 @@ -1972,6 +2034,34 @@
      SAH_TRACEZ_INFO(ME, "%s: endpoint is connecting to (%s) %s over chspec(%s)",
@@ -125,7 +107,7 @@ Signed-off-by: Abhi Teja Cholleti <acholleti@qti.qualcomm.com>
 +     * corresponding bSTA MLD link) and every MLO neighbour FH for the same
 +     * reason.
 +     */
-+    s_disableFronthaul(pRad);
++    pRad->pFA->mfn_wrad_stopFronthaul(pRad);
 +    T_SSID* pSSID_conn = pEP->pSSID;
 +    if(pSSID_conn && pSSID_conn->pMldLink) {
 +        wld_for_eachNeighMldLink_safe(pNgLink_conn, pSSID_conn->pMldLink) {
@@ -139,34 +121,34 @@ Signed-off-by: Abhi Teja Cholleti <acholleti@qti.qualcomm.com>
 +            }
 +            SAH_TRACEZ_WARNING(ME, "%s: pre-disabling MLO neighbour FH %s before bSTA MLD link add",
 +                               pEP->Name, pNgRad_conn->Name);
-+            s_disableFronthaul(pNgRad_conn);
++            pNgRad_conn->pFA->mfn_wrad_stopFronthaul(pNgRad_conn);
 +        }
 +    }
  
      swl_chanspec_t currChanSpec = SWL_CHANSPEC_EMPTY;
      pRad->pFA->mfn_wrad_getChanspec(pRad, &currChanSpec);
-@@ -2081,13 +2171,10 @@
+@@ -2276,13 +2336,10 @@
                  if(!pNgRad || (pNgRad == pRad)) {
                      continue;
                  }
-+                s_disableFronthaul(pNgRad);
++                pNgRad->pFA->mfn_wrad_stopFronthaul(pNgRad);
              }
          }
 -        if(!pNgRad || (pNgRad == pRad)) {
--            s_disableFronthaul(pRad);
+-            pRad->pFA->mfn_wrad_stopFronthaul(pRad);
 -        } else {
--            s_disableFronthaul(pNgRad);
+-            pNgRad->pFA->mfn_wrad_stopFronthaul(pNgRad);
 -        }
-+        s_disableFronthaul(pRad);
++        pRad->pFA->mfn_wrad_stopFronthaul(pRad);
      }
  }
  
---- a/src/Plugin/wifiGen_eventHandlers.c	2026-10-09 17:33:52.775772464 +0530
-+++ b/src/Plugin/wifiGen_eventHandlers.c	2026-10-10 17:08:51.372091681 +0530
-@@ -733,6 +733,18 @@
-      * to the FH VAPs on THIS radio so both the BH STA and FH AP switch together.
+--- a/src/Plugin/wifiGen_eventHandlers.c
++++ b/src/Plugin/wifiGen_eventHandlers.c
+@@ -610,6 +610,18 @@
+      * switch (err=-16 EBUSY) while waiting on the FH side.
       */
-     if(wld_secDmn_isEnabled(pRad->hostapd)) {
+     if((pEP != NULL) && wld_secDmn_isEnabled(pRad->hostapd)) {
 +        /*
 +         * If the EP is CONNECTED the bSTA vdev already owns the channel context.
 +         * Issuing a CSA to a different channel causes DUAL_HOME_CHANNEL_CONFLICT.
@@ -202,3 +184,12 @@ Signed-off-by: Abhi Teja Cholleti <acholleti@qti.qualcomm.com>
              if((pRad->pFA->mfn_misc_has_support(pRad, NULL, "CSA", 0)) &&
                 ((wld_channel_is_band_usable(pRad->targetChanspec.chanspec)) ||
                  (pRad->pFA->mfn_misc_has_support(pRad, NULL, "DFS_OFFLOAD", 0)))) {
+@@ -1492,6 +1492,8 @@
+     if(wifiGen_hapd_checkActive(pRad)) {
+         // disable BSSs to allow wpa_supplicant to do scan
+         SAH_TRACEZ_INFO(ME, "%s: disable hostapd ifaces to let wpa_supplicant take the control", pRad->Name);
++        wld_rad_hostapd_disable(pRad);
++        wld_rad_resetApMldLinks(pRad);
+         setBitLongArray(pRad->fsmRad.FSM_BitActionArray, FSM_BW, GEN_FSM_DISABLE_HOSTAPD);
+         wld_rad_doCommitIfUnblocked(pRad);
+         return SWL_RC_OK;

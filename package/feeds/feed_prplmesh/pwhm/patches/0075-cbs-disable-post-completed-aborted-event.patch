@@ -16,14 +16,14 @@ diff --git a/include/wld/wld.h b/include/wld/wld.h
 index 957ae14..f0a0f72 100644
 --- a/include/wld/wld.h
 +++ b/include/wld/wld.h
-@@ -1748,6 +1748,7 @@ struct WLD_RADIO {
-    uint32_t nrUserPuncturedSubChannels;                         /* Nr of user-punctured sub channels */
-    bool radarUpdatingDisabledSubChannels;                       /* True while radar path is updating DisabledSubChannels DM */
-    bool pendingUserPuncturingReapply;                           /* True when a re-apply CSA for user puncturing is pending (deferred until current CSA completes) */
-+   bool cbsEventUpdating;                                       /* True when CBS event callback is updating CBS.Enable DM — skip wpa_ctrl command */
- };
+@@ -1820,6 +1820,7 @@ struct WLD_RADIO {
+     uint32_t nrUserPuncturedSubChannels;                         /* Nr of user-punctured sub channels */
+     bool radarUpdatingDisabledSubChannels;                       /* True while radar path is updating DisabledSubChannels DM */
+     bool pendingUserPuncturingReapply;                           /* True when a re-apply CSA for user puncturing is pending (deferred until current CSA completes) */
++    bool cbsEventUpdating;                                       /* True when CBS event callback is updating CBS.Enable DM — skip wpa_ctrl command */
  
- typedef struct {
+     wld_sensing_exchangeTypes_m supportedSensingExchangeTypes; /* supported sensing exchange types */
+     char supportedSensingDataTypes[DATA_TYPE_MAX_LEN];         /* supported sensing data types */
 diff --git a/odl/wld_radio.odl b/odl/wld_radio.odl
 index 08921a8..ceb3da0 100644
 --- a/odl/wld_radio.odl

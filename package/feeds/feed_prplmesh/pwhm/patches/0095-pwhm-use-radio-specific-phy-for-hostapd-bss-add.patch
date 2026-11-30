@@ -27,14 +27,13 @@ Signed-off-by: Nikhil Gurram <nikhgurr@qti.qualcomm.com>
 +#include "wld_rad_nl80211.h"
  
  #define ME "hapdRad"
-@@ -524,8 +525,10 @@ swl_rc_ne wld_rad_hostapd_addConf(T_Radio* pR) {
-     wld_wpaCtrlInterface_t* pgIface = wld_secDmn_getGlobalCtrlIface(pR->hostapd);
+@@ -563,7 +563,9 @@
      ASSERT_NOT_NULL(pgIface, SWL_RC_ERROR, ME, "%s: hostapd has no global iface ready", pR->Name);
      ASSERT_STR(pR->wiphyName, SWL_RC_ERROR, ME, "%s: Empty wPhy name", pR->Name);
      swl_rc_ne rc;
--    rc = wld_wpaCtrl_sendCmdFmtCheckResponse(pgIface, "OK", "ADD bss_config=%s:%s", pR->wiphyName, pR->hostapd->cfgFile);
+-    rc = wld_wpaCtrl_sendCmdFmtCheckResponse(pgIface, WLD_WPACTRL_REPLY_OK, "ADD bss_config=%s:%s", pR->wiphyName, pR->hostapd->cfgFile);
 +    uint32_t radioIdx = wld_rad_nl80211_getRadioIdx(pR);
-+    rc = wld_wpaCtrl_sendCmdFmtCheckResponse(pgIface, "OK", "ADD bss_config=%s.%u:%s",
++    rc = wld_wpaCtrl_sendCmdFmtCheckResponse(pgIface, WLD_WPACTRL_REPLY_OK, "ADD bss_config=%s.%u:%s",
 +                                             pR->wiphyName, radioIdx, pR->hostapd->cfgFile);
      //the call may timeout while being applied, but that only happens on success
      if(rc == SWL_RC_NOT_AVAILABLE) {
@@ -48,16 +47,14 @@ Signed-off-by: Nikhil Gurram <nikhgurr@qti.qualcomm.com>
 +#include "wld_rad_nl80211.h"
  
  #define ME "hapdAP"
-@@ -1726,7 +1727,9 @@ swl_rc_ne wld_ap_hostapd_addBssConf(T_AccessPoint* pAP) {
+@@ -1794,7 +1794,9 @@
      ASSERTI_FALSE(swl_str_isEmpty(confFilePath), SWL_RC_ERROR, ME, "%s: empty config file", pAP->alias);
  
      SAH_TRACEZ_INFO(ME, "%s: adding bss config using %s", pAP->alias, confFilePath);
--    swl_rc_ne rc = wld_wpaCtrl_sendCmdFmtCheckResponse(pgIface, "OK", "ADD bss_config=%s:%s", pRad->wiphyName, confFilePath);
+-    swl_rc_ne rc = wld_wpaCtrl_sendCmdFmtCheckResponse(pgIface, WLD_WPACTRL_REPLY_OK, "ADD bss_config=%s:%s", pRad->wiphyName, confFilePath);
 +    uint32_t radioIdx = wld_rad_nl80211_getRadioIdx(pRad);
-+    swl_rc_ne rc = wld_wpaCtrl_sendCmdFmtCheckResponse(pgIface, "OK", "ADD bss_config=%s.%u:%s",
++    swl_rc_ne rc = wld_wpaCtrl_sendCmdFmtCheckResponse(pgIface, WLD_WPACTRL_REPLY_OK, "ADD bss_config=%s.%u:%s",
 +                                                       pRad->wiphyName, radioIdx, confFilePath);
      ASSERT_TRUE(swl_rc_isOk(rc), rc, ME, "%s: fail to add bss config", pAP->alias);
  
      return rc;
--- 
-2.43.0

@@ -11,10 +11,10 @@ diff --git a/src/Plugin/wifiGen_eventHandlers.c b/src/Plugin/wifiGen_eventHandle
 index 5dbdddb..1e25c91 100644
 --- a/src/Plugin/wifiGen_eventHandlers.c
 +++ b/src/Plugin/wifiGen_eventHandlers.c
-@@ -536,6 +536,9 @@ static void s_saveChanChanged(T_Radio* pRad, swl_chanspec_t* pChanSpec, wld_chan
+@@ -571,6 +571,9 @@ static void s_saveChanChanged(T_Radio* pRad, swl_chanspec_t* pChanSpec, wld_channelChangeReason_e reason) {
+         return SWL_RC_DONE;
      }
-     swl_rc_ne rc = wld_chanmgt_reportCurrentChanspec(pRad, *pChanSpec, reason);
-     ASSERTS_FALSE(rc < SWL_RC_OK, , ME, "no changes to be reported");
+     ASSERTS_FALSE(rc < SWL_RC_OK, rc, ME, "no changes to be reported");
 +    if(wld_rad_is_6ghz(pRad)) {
 +        wld_rad_hostapd_set6GHzPowerMode(pRad);
 +    }

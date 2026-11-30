@@ -10,12 +10,12 @@ diff --git a/include/wld/wld_chanmgt.h b/include/wld/wld_chanmgt.h
 index f23b4ac..3959c59 100644
 --- a/include/wld/wld_chanmgt.h
 +++ b/include/wld/wld_chanmgt.h
-@@ -112,5 +112,6 @@ swl_rc_ne wld_chanmgt_updateApplicableRadBwMask(T_Radio* pRad);
- swl_radBw_m wld_chanmgt_getApplicableRadBwMask(T_Radio* pRad);
- swl_radBw_e wld_chanmgt_getHighestApplicableRadBw(T_Radio* pRad);
- swl_bandwidth_e wld_chanmgt_getHighestApplicableBw(T_Radio* pRad);
-+void wld_chanmgt_setNOPPeriod_pwf(void* priv, amxd_object_t* object, amxd_param_t* param, const amxc_var_t* const newValue);
+@@ -150,4 +150,6 @@
+  */
+ swl_rc_ne wld_chanmgt_resetDmChanSyncPending(const wld_rad_chanChange_t* pChanChgCtx);
  
++void wld_chanmgt_setNOPPeriod_pwf(void* priv, amxd_object_t* object, amxd_param_t* param, const amxc_var_t* const newValue);
++
  #endif /* _WLD_CHANMGT_PCB_H_ */
 diff --git a/include/wld/wld_rad_nl80211.h b/include/wld/wld_rad_nl80211.h
 index 995bdfc..2c6ef5c 100644
@@ -114,7 +114,7 @@ index cc60c92..20ca65d 100644
 +                        * Controls whether the radio marks subchannels via QCA vendor commands.
 +                        */
 +                       %persistent bool SubChannelMarkingEnable {
-+                               on action write call _wld_chanmgt_setSubChannelMarking_pwf;
++                               on action write call wld_chanmgt_setSubChannelMarking_pwf;
 +                               default true;
 +                       }
 +                       /**

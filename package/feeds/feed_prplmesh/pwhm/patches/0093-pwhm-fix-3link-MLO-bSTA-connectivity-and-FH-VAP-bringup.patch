@@ -39,39 +39,8 @@ Signed-off-by: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
 ---
 --- a/src/Plugin/wifiGen_fsm.c	2026-10-13 23:57:30.455856959 +0530
 +++ b/src/Plugin/wifiGen_fsm.c	2026-10-14 02:17:23.925105826 +0530
-@@ -1127,10 +1127,29 @@
- static void s_restoreFronthaul(T_Radio* pRad) {
-     if(wifiGen_hapd_isAlive(pRad) && s_checkHapdDown(pRad)) {
-         wld_epConnectionStatus_e connState = EPCS_DISABLED;
--        wld_wpaSupp_ep_getConnState(wld_rad_getEnabledEndpoint(pRad), &connState);
-+        T_EndPoint* pEnabledEP = wld_rad_getEnabledEndpoint(pRad);
-+        wld_wpaSupp_ep_getConnState(pEnabledEP, &connState);
-         if((connState == EPCS_IDLE) || (connState == EPCS_DISABLED) ||
-            (connState == EPCS_PASSIVE)) {
-             SAH_TRACEZ_INFO(ME, "%s: restore fronthaul chanspec conf", pRad->Name);
-+            swl_chanspec_t tgt = wld_chanmgt_getTgtChspec(pRad);
-+            if(!wld_channel_is_band_usable(tgt) && (pEnabledEP != NULL)) {
-+                swl_chanspec_t epCur = SWL_CHANSPEC_EMPTY;
-+                wld_nl80211_ifaceInfo_t epIfInfo;
-+                if(wld_ep_nl80211_getInterfaceInfo(pEnabledEP, &epIfInfo) >= SWL_RC_OK) {
-+                    wld_nl80211_chanSpecNlToSwl(&epCur, &epIfInfo.chanSpec);
-+                }
-+                if((epCur.channel > 0) && wld_channel_is_band_usable(epCur) &&
-+                   (epCur.band == tgt.band)) {
-+                    SAH_TRACEZ_WARNING(ME, "%s: FH tgt %s is DFS; EP connected on non-DFS %s: "
-+                                       "override FH tgt to avoid CAC on restore",
-+                                       pRad->Name,
-+                                       swl_typeChanspecExt_toBuf32(tgt).buf,
-+                                       swl_typeChanspecExt_toBuf32(epCur).buf);
-+                    wld_chanmgt_setTargetChanspec(pRad, epCur, false, CHAN_REASON_EP_MOVE,
-+                                                 "ep connected noDFS restore");
-+                }
-+            }
-             pRad->pFA->mfn_wrad_setChanspec(pRad, true);
-         }
-     }
-@@ -1300,15 +1319,44 @@
-     if(wld_rad_hasMloSupport(pRad) && s_checkHapdDown(pRad)) {
+@@ -1412,16 +1412,45 @@
+     if(wld_rad_hasMloSupport(pRad) && wifiGen_hapd_checkDown(pRad)) {
          SAH_TRACEZ_WARNING(ME, "%s: MLO radio FH down before ENABLE: flushing stale MLD link state",
                             pRad->Name);
 -        wld_wpaCtrlMngr_t* pMgr = wld_secDmn_getWpaCtrlMgr(pRad->hostapd);
@@ -88,11 +57,12 @@ Signed-off-by: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
 +        wld_rad_forEachAp(pDisableAP, pRad) {
 +            if(pDisableAP && wld_wpaCtrlInterface_isReady(pDisableAP->wpaCtrlInterface)) {
 +                wld_wpaCtrl_sendCmdCheckResponseExt(pDisableAP->wpaCtrlInterface,
-+                                                    "DISABLE", "OK", 5000);
++                                                    "DISABLE", WLD_WPACTRL_REPLY_OK, 5000);
 +            }
          }
          wld_rad_resetApMldLinks(pRad);
      }
+     wifiGen_hapd_restoreMainIface(pRad);
      wld_rad_hostapd_enable(pRad);
      pRad->fsmRad.timeout_msec = 500;
 +    /*
@@ -127,15 +97,16 @@ Signed-off-by: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
      swl_rc_ne rc = wld_ep_nl80211_getInterfaceInfo(pEP, &epIfInfo);
      if(swl_rc_isOk(rc)) {
          const wld_nl80211_chanSpec_t* pNlChspec = &epIfInfo.chanSpec;
-@@ -1747,7 +1796,10 @@
+@@ -2017,7 +2017,11 @@
                   ((swl_typeChanspec_equals(wld_chanmgt_getTgtChspec(pRad), tgtChspec)) &&
                    (swl_str_matches(pRad->targetChanspec.reasonExt, "ep preConnect")) &&
                    (pRad->targetChanspec.isApplied == SWL_TRL_FALSE)) ||
--                 (!wifiGen_hapd_isAlive(pRad)) || (!s_checkHapdActive(pRad)))) {
-+                 (!wifiGen_hapd_isAlive(pRad)) || (!s_checkHapdActive(pRad)) ||
+-                 (!wifiGen_hapd_isAlive(pRad)) || (!wifiGen_hapd_checkActive(pRad)))) {
++                 (!wifiGen_hapd_isAlive(pRad)) || (!wifiGen_hapd_checkActive(pRad)) ||
 +                 /* FH was disabled to allow bSTA to connect; skip reconnect-for-chanspec-sync
-+                  * so s_delayRestoreFronthaul (below) brings FH up without an extra disconnect. */
-+                 (s_checkHapdDown(pRad)))) {
++                  * here so the fronthaul-restore logic (triggered via the EP connection-status
++                  * event) brings FH back up without an extra disconnect. */
++                 (wifiGen_hapd_checkDown(pRad)))) {
                  wld_chanmgt_setTargetChanspec(pRad, tgtChspec, false, CHAN_REASON_EP_MOVE, "ep preConnect");
                  if((swl_typeChanspec_equals(wld_chanmgt_getTgtChspec(pRad), tgtChspec)) &&
                     (pRad->targetChanspec.isApplied != SWL_TRL_FALSE)) {
@@ -150,6 +121,42 @@ Signed-off-by: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
          swl_chanspec_t tgtChspec = wld_chanmgt_getTgtChspec(pRad);
          if((s_checkHapdDown(pRad) || (pRad->status == RST_DORMANT)) &&
             ((curChspec.channel == 0) || swl_typeChanspec_equals(curChspec, tgtChspec))) {
+--- a/src/Plugin/wifiGen_rad.c
++++ b/src/Plugin/wifiGen_rad.c
+@@ -71,6 +71,7 @@
+ #include "wld/wld_linuxIfUtils.h"
+ #include "wld/wld_linuxIfStats.h"
+ #include "wld/wld_rad_nl80211.h"
++#include "wld/wld_ep_nl80211.h"
+ #include "wld/wld_rad_hostapd_api.h"
+ #include "wld/wld_wpaSupp_ep_api.h"
+ #include "wld/wld_eventing.h"
+@@ -1506,6 +1507,25 @@
+     ASSERTS_TRUE(wifiGen_hapd_isAlive(pRad), SWL_RC_INVALID_STATE, ME, "%s: hapd not running", pRad->Name);
+     if(wifiGen_hapd_checkDown(pRad)) {
+         SAH_TRACEZ_INFO(ME, "%s: restore fronthaul chanspec conf", pRad->Name);
++        swl_chanspec_t tgt = wld_chanmgt_getTgtChspec(pRad);
++        T_EndPoint* pEnabledEP = wld_rad_getEnabledEndpoint(pRad);
++        if(!wld_channel_is_band_usable(tgt) && (pEnabledEP != NULL)) {
++            swl_chanspec_t epCur = SWL_CHANSPEC_EMPTY;
++            wld_nl80211_ifaceInfo_t epIfInfo;
++            if(wld_ep_nl80211_getInterfaceInfo(pEnabledEP, &epIfInfo) >= SWL_RC_OK) {
++                wld_nl80211_chanSpecNlToSwl(&epCur, &epIfInfo.chanSpec);
++            }
++            if((epCur.channel > 0) && wld_channel_is_band_usable(epCur) &&
++               (epCur.band == tgt.band)) {
++                SAH_TRACEZ_WARNING(ME, "%s: FH tgt %s is DFS; EP connected on non-DFS %s: "
++                                   "override FH tgt to avoid CAC on restore",
++                                   pRad->Name,
++                                   swl_typeChanspecExt_toBuf32(tgt).buf,
++                                   swl_typeChanspecExt_toBuf32(epCur).buf);
++                wld_chanmgt_setTargetChanspec(pRad, epCur, false, CHAN_REASON_EP_MOVE,
++                                             "ep connected noDFS restore");
++            }
++        }
+         return pRad->pFA->mfn_wrad_setChanspec(pRad, true);
+     }
+     return SWL_RC_DONE;
 --- a/src/Plugin/wifiGen_eventHandlers.c	2026-10-13 23:57:30.459857162 +0530
 +++ b/src/Plugin/wifiGen_eventHandlers.c	2026-10-13 23:58:12.269976937 +0530
 @@ -2394,6 +2394,41 @@
@@ -218,16 +225,16 @@ Signed-off-by: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
      }
  
      if((wld_wpaCtrl_getInReplyParamValStr(statusBuf, "address", macStr.cMac, SWL_MAC_CHAR_LEN) >= 0) && swl_mac_charIsValidStaMac(&macStr)) {
---- a/src/nl80211/wld_rad_hostapd_api.c	2026-10-13 23:57:30.463857364 +0530
-+++ b/src/nl80211/wld_rad_hostapd_api.c	2026-10-13 23:58:12.273977139 +0530
-@@ -477,12 +477,27 @@
+--- a/src/nl80211/wld_rad_hostapd_api.c
++++ b/src/nl80211/wld_rad_hostapd_api.c
+@@ -522,12 +522,27 @@
   */
  swl_rc_ne wld_rad_hostapd_disable(T_Radio* pR) {
      ASSERT_NOT_NULL(pR, SWL_RC_INVALID_PARAM, ME, "NULL");
 -    wld_wpaCtrlMngr_t* pMgr = wld_secDmn_getWpaCtrlMgr(pR->hostapd);
 -    wld_wpaCtrlInterface_t* pIface = wld_wpaCtrlMngr_getFirstReadyInterface(pMgr);
 -    ASSERT_NOT_NULL(pIface, SWL_RC_ERROR, ME, "%s: hostapd has no wpactrl iface ready", pR->Name);
--    bool ret = wld_wpaCtrl_sendCmdCheckResponseExt(pIface, "DISABLE", "OK", 5000);
+-    bool ret = wld_wpaCtrl_sendCmdCheckResponseExt(pIface, "DISABLE", WLD_WPACTRL_REPLY_OK, 5000);
 -    ASSERTS_TRUE(ret, SWL_RC_ERROR, ME, "%s: disabling failed", wld_wpaCtrlInterface_getName(pIface));
 -    return SWL_RC_OK;
 +    /* Send DISABLE to every AP BSS interface so all AP vdevs on this radio
@@ -240,7 +247,7 @@ Signed-off-by: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
 +    wld_rad_forEachAp(pAP, pR) {
 +        if(pAP && wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface)) {
 +            bool ret = wld_wpaCtrl_sendCmdCheckResponseExt(pAP->wpaCtrlInterface,
-+                                                           "DISABLE", "OK", 5000);
++                                                           "DISABLE", WLD_WPACTRL_REPLY_OK, 5000);
 +            SAH_TRACEZ_INFO(ME, "%s: DISABLE %s -> %s", pR->Name,
 +                            wld_wpaCtrlInterface_getName(pAP->wpaCtrlInterface),
 +                            ret ? "OK" : "FAIL");

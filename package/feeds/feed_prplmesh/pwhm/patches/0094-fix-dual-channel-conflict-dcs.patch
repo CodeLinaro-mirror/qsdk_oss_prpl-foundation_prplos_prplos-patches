@@ -14,10 +14,11 @@ diff --git a/src/Plugin/wifiGen_eventHandlers.c b/src/Plugin/wifiGen_eventHandle
 index 0833307..e51d952 100644
 --- a/src/Plugin/wifiGen_eventHandlers.c
 +++ b/src/Plugin/wifiGen_eventHandlers.c
-@@ -596,6 +596,21 @@ static void s_chanSwitchStartedCb(void* userData, char* ifName _UNUSED, swl_chan
-                        swl_freqBandExt_str[chanSpec->band]);
+@@ -601,6 +601,22 @@
+     SAH_TRACEZ_WARNING(ME, "%s: channel-switch-started event central_chan=%d bandwidth=%s band=%s ext=%d", pRad->Name,
+                        chanSpec->channel, swl_bandwidth_str[chanSpec->bandwidth], swl_freqBandExt_str[chanSpec->band], chanSpec->extensionHigh);
  
-     if(!wld_rad_hasRunningEndpoint(pRad)) {
++    if((pEP == NULL) && !wld_rad_hasRunningEndpoint(pRad) && wld_secDmn_isEnabled(pRad->hostapd)) {
 +        /*
 +         * DCS-triggered ACS: when DCS triggers a channel change on one VAP (e.g. wlan1.2 BH AP),
 +         * mac80211 requires ALL interfaces on the same radio to participate in the CSA
@@ -25,17 +26,17 @@ index 0833307..e51d952 100644
 +         * issue CHAN_SWITCH to all VAPs so they all participate, preventing
 +         * DUAL_HOME_CHANNEL_CONFLICT when the switching VAP tries to restart on the new channel.
 +         */
-+        if(wld_secDmn_isEnabled(pRad->hostapd)) {
-+            SAH_TRACEZ_WARNING(ME, "%s: DCS-triggered CSA (no EP): issuing CHAN_SWITCH to co-radio VAPs (ch=%d bw=%s)",
-+                               pRad->Name, chanSpec->channel, swl_bandwidth_str[chanSpec->bandwidth]);
-+            pRad->targetChanspec.chanspec = *chanSpec;
-+            pRad->targetChanspec.reason = CHAN_REASON_EP_MOVE;
-+            wld_rad_hostapd_switchChannel(pRad);
-+            return;
-+        }
-         /*
-          * Defer to s_chanSwitchCb so the QCA vendor event (e.g. AWGN reason)
-          * can set targetChanspec.reason before the chanspec is committed.
++        SAH_TRACEZ_WARNING(ME, "%s: DCS-triggered CSA (no EP): issuing CHAN_SWITCH to co-radio VAPs (ch=%d bw=%s)",
++                           pRad->Name, chanSpec->channel, swl_bandwidth_str[chanSpec->bandwidth]);
++        pRad->targetChanspec.chanspec = *chanSpec;
++        pRad->targetChanspec.reason = CHAN_REASON_EP_MOVE;
++        wld_rad_hostapd_switchChannel(pRad);
++        return;
++    }
++
+     /*
+      * mac80211 channel-context constraint: if this physical radio also hosts
+      * active FH VAPs (hostapd), ALL interfaces sharing the channel context
 diff --git a/src/nl80211/wld_hostapd_cfgFile.c b/src/nl80211/wld_hostapd_cfgFile.c
 index cf2c0a3..c597a65 100644
 --- a/src/nl80211/wld_hostapd_cfgFile.c

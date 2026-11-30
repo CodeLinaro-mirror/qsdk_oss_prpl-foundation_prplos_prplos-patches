@@ -12,8 +12,9 @@ Signed-off-by: Nikhil Gurram <nikhgurr@qti.qualcomm.com>
 diff --git a/include/wld/wld_nl80211_api.h b/include/wld/wld_nl80211_api.h
 --- a/include/wld/wld_nl80211_api.h
 +++ b/include/wld/wld_nl80211_api.h
-@@ -455,5 +455,12 @@
- swl_rc_ne wld_nl80211_setWiphyStaDfsEn(wld_nl80211_state_t* state, uint32_t ifIndex, bool enable);
+@@ -314,6 +314,13 @@
+  */
+ swl_rc_ne wld_nl80211_setInterfaceUse4Mac(wld_nl80211_state_t* state, uint32_t ifIndex, bool use4Mac);
  
 +/**
 + * @brief Enable or disable 20 MHz low-power mode for an AP MLO link.
@@ -24,11 +25,13 @@ diff --git a/include/wld/wld_nl80211_api.h b/include/wld/wld_nl80211_api.h
 +                                        bool enable);
  
  /*
-  * @brief configure automatic transmit power level
+  * @brief count current number of registered nl80211 wiphy devices
 diff --git a/src/nl80211/wld_nl80211_api.c b/src/nl80211/wld_nl80211_api.c
 --- a/src/nl80211/wld_nl80211_api.c
 +++ b/src/nl80211/wld_nl80211_api.c
-@@ -813,2 +813,20 @@
+@@ -814,6 +814,25 @@
+     return rc;
+ }
  
 +swl_rc_ne wld_nl80211_setLowPower20MHz(wld_nl80211_state_t* state,
 +                                        uint32_t ifIndex,
@@ -48,22 +51,60 @@ diff --git a/src/nl80211/wld_nl80211_api.c b/src/nl80211/wld_nl80211_api.c
 +    NL_ATTRS_CLEAR(&attribs);
 +    return rc;
 +}
-
++
  static swl_rc_ne s_setTxPower(wld_nl80211_state_t* state, uint32_t ifIndex, int8_t mloLinkId, enum nl80211_tx_power_setting type, int32_t dbm) {
+     NL_ATTRS(attribs, ARR(NL_ATTR_VAL(NL80211_ATTR_WIPHY_TX_POWER_SETTING, type)));
+ 
 diff --git a/src/wld_radio.c b/src/wld_radio.c
 --- a/src/wld_radio.c
 +++ b/src/wld_radio.c
-@@ -68,0 +69,4 @@
+@@ -75,6 +75,10 @@
+ #define QCA_NL80211_VENDOR_ID OUI_QCA
+ #endif
+ 
 +#include <stdint.h>
 +#include <net/if.h>
 +#include "wld_nl80211_api.h"
 +#include "wld_mld.h"
-@@ -6663,3 +6663,4 @@
+ 
+ #include <string.h>
+ #include <assert.h>
+@@ -6972,6 +6976,26 @@
+     SAH_TRACEZ_OUT(ME);
+ }
+ 
++static void _wld_rad_setLowPower20MHz_pwf(void* priv _UNUSED,
++                                           amxd_object_t* object,
++                                           amxd_param_t* param,
++                                           const amxc_var_t* const newValue) {
++    SAH_TRACEZ_INFO(ME, "SetLowPower20MHz: callback enter");
++    /* The write action is already invoked on the Radio instance. Do not
++     * call wld_rad_fromObj() here: it re-validates the complete object tree
++     * and can block while the DM transaction is held. */
++    T_Radio* pRad = object != NULL ? (T_Radio*) object->priv : NULL;
++    if(pRad == NULL && param != NULL) {
++        amxd_object_t* owner = amxd_param_get_owner(param);
++        pRad = owner != NULL ? (T_Radio*) owner->priv : NULL;
++    }
++    if(pRad == NULL || newValue == NULL) {
++        SAH_TRACEZ_WARNING(ME, "SetLowPower20MHz: invalid radio or value");
++        return;
++    }
++    wld_rad_applyLowPower20MHz(pRad, amxc_var_dyncast(bool, newValue));
++}
++
+ /**
+  * @brief Write handler for Radio.{i}.PowerSaveEnable
+  *
+@@ -7154,3 +7178,4 @@
                    SWLA_DM_PARAM_HDLR("PowerSaveEnable", s_setPowerSaveEnable_pwf),
                    SWLA_DM_PARAM_HDLR("StrictPassiveScan", s_setStrictPassiveScan_pwf),
 +                  SWLA_DM_PARAM_HDLR("SetLowPower20MHz", _wld_rad_setLowPower20MHz_pwf),
                    SWLA_DM_PARAM_HDLR("CSwOpts", s_setCSwOpts_pwf),
-@@ -7556,0 +7556,44 @@
+@@ -8020,3 +8045,47 @@
+     return amxd_status_ok;
+ }
+ 
 +void wld_rad_applyLowPower20MHz(T_Radio* pRad, bool enable) {
 +    T_AccessPoint* pAP = NULL;
 +    T_SSID* pTargetSsid = NULL;
@@ -111,55 +152,26 @@ diff --git a/src/wld_radio.c b/src/wld_radio.c
 diff --git a/include/wld/wld_radio.h b/include/wld/wld_radio.h
 --- a/include/wld/wld_radio.h
 +++ b/include/wld/wld_radio.h
-@@ -341,1 +341,6 @@
- void wld_rad_updateState(T_Radio* pRad, bool forceVapUpdate);
+@@ -340,6 +340,7 @@
+ bool wld_rad_isUp(T_Radio* pRad);
+ int wld_rad_getSocket(T_Radio* rad);
+ void wld_rad_resetStatusHistogram(T_Radio* pRad);
 +void wld_rad_applyLowPower20MHz(T_Radio* pRad, bool enable);
-+void _wld_rad_setLowPower20MHz_pwf(void* priv,
-+                                    amxd_object_t* object,
-+                                    amxd_param_t* param,
-+                                    const amxc_var_t* const newValue);
-diff --git a/src/Plugin/wld_plugin.c b/src/Plugin/wld_plugin.c
---- a/src/Plugin/wld_plugin.c
-+++ b/src/Plugin/wld_plugin.c
-@@ -74,8 +74,30 @@
- #include "wld/Features/wld_persist.h"
- #include "wld/wld_eventing.h"
-+#include "wld/wld_radio.h"
-+#include <amxo/amxo_resolvers.h>
+ void wld_rad_updateState(T_Radio* pRad, bool forceVapUpdate);
  
- #define ME "wld"
- 
-+void _wld_rad_setLowPower20MHz_pwf(void* priv _UNUSED,
-+                                  amxd_object_t* object,
-+                                  amxd_param_t* param,
-+                                  const amxc_var_t* const newValue) {
-+    SAH_TRACEZ_INFO(ME, "SetLowPower20MHz: callback enter");
-+    /* The write action is already invoked on the Radio instance. Do not
-+     * call wld_rad_fromObj() here: it re-validates the complete object tree
-+     * and can block while the DM transaction is held. */
-+    T_Radio* pRad = object != NULL ? (T_Radio*) object->priv : NULL;
-+    if(pRad == NULL && param != NULL) {
-+        amxd_object_t* owner = amxd_param_get_owner(param);
-+        pRad = owner != NULL ? (T_Radio*) owner->priv : NULL;
-+    }
-+    if(pRad == NULL || newValue == NULL) {
-+        SAH_TRACEZ_WARNING(ME, "SetLowPower20MHz: invalid radio or value");
-+        return;
-+    }
-+    wld_rad_applyLowPower20MHz(pRad, amxc_var_dyncast(bool, newValue));
-+}
-+
- 
- static void s_sendLifecycleEvent(wld_lifecycleEvent_e change) {
-
+ T_AccessPoint* wld_radio_getVapFromRole(T_Radio* pRad, wld_apRole_e role);
 diff --git a/odl/wld_radio.odl b/odl/wld_radio.odl
 --- a/odl/wld_radio.odl
 +++ b/odl/wld_radio.odl
-@@ -4071,1 +4071,6 @@
-                }
-+
+@@ -4198,6 +4198,11 @@
+ 			 */
+ 			%read-only bool MSCSSupport;
+ 
 +                /** Enable or disable 20 MHz low-power mode for an AP MLO link. */
 +                %persistent bool SetLowPower20MHz {
 +                        default false;
 +                }
 +
+ 			/**
+ 			 * Indicates if Stream Classification Service (SCS) is supported.
+ 			 */

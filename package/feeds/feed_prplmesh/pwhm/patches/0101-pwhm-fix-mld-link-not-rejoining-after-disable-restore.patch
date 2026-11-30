@@ -75,29 +75,6 @@ Signed-off-by: Kartheek E <karte@qti.qualcomm.com>
      /* MLDUnit is updated before the old group's UPDATE event. The moving
       * link can still be enabled and active here; it is no longer a candidate
       * for the old group's primary, regardless of its runtime link ID. */
---- a/src/nl80211/wld_hostapd_ap_api.c
-+++ b/src/nl80211/wld_hostapd_ap_api.c
-@@ -1753,8 +1753,18 @@
-         ASSERT_TRUE(swl_rc_isOk(rc) && !swl_str_isEmpty(runIface), SWL_RC_ERROR,
-                     ME, "%s: cannot identify runtime BSS for removal", pAP->alias);
-         rc = wld_ap_hostapd_getMldLinkId(pAP, &linkId);
--        ASSERT_TRUE(swl_rc_isOk(rc) || (pAP->pSSID == NULL) || (pAP->pSSID->pMldLink == NULL),
--                    SWL_RC_ERROR, ME, "%s: cannot identify runtime MLD link for removal", pAP->alias);
-+        if(!swl_rc_isOk(rc)) {
-+            /* STATUS has no "link_id" because the runtime BSS is no longer a
-+             * live multi-link group (hostapd only reports link_id for an
-+             * active MLD member), even though WLD may still model this AP's
-+             * SSID as part of an MLD while the link is being detached/
-+             * rejoined. getMldLinkId() already defaulted linkId to
-+             * NO_LINK_ID in that case: remove the plain standalone BSS
-+             * instead of failing forever on a condition that never changes. */
-+            SAH_TRACEZ_WARNING(ME, "%s: no runtime MLD link_id (rc=%d), removing as standalone BSS",
-+                               pAP->alias, rc);
-+            linkId = NO_LINK_ID;
-+        }
-     }
-     if(linkId >= 0) {
-         rc = wld_wpaCtrl_sendCmdFmtCheckResponse(pgIface, "OK", "REMOVE %s %d", runIface, linkId);
 --- a/src/wld_accesspoint.c
 +++ b/src/wld_accesspoint.c
 @@ -1522,6 +1522,8 @@

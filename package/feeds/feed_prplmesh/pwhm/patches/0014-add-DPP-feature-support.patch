@@ -380,13 +380,15 @@ Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
  #include "wld_epMld.h"
  
  /* Function prototypes for helpers. */
-@@ -664,6 +665,9 @@ static void s_setDefaults(T_EndPoint* pE
+@@ -664,8 +665,11 @@ static void s_setDefaults(T_EndPoint* pE
      pEP->multiAPProfile = MULTIAP_NOT_SUPPORTED;
      pEP->peerMultiAPProfile = MULTIAP_NOT_SUPPORTED;
      pEP->multiAPVlanId = 0;
 +
 +    swl_str_copy(pEP->DPP_Role, sizeof(pEP->DPP_Role), "Enrollee");
 +    swl_str_copy(pEP->DPP_BootstrapType, sizeof(pEP->DPP_BootstrapType), "QR");
+ 
+     pEP->onActionReadCtx.minRefreshPeriodMs = wld_config_getMinStatsRefreshPeriodMs();
  }
  
  static void s_sendChangeEvent(T_EndPoint* pEP, wld_ep_changeEvent_e changeType, void* data) {

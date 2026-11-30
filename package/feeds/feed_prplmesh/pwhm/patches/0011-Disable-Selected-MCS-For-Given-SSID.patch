@@ -15,15 +15,17 @@ diff --git a/include/wld/wld.h b/include/wld/wld.h
 index 70ae124..eb60953 100644
 --- a/include/wld/wld.h
 +++ b/include/wld/wld.h
-@@ -1997,6 +1997,8 @@ struct S_ACCESSPOINT {
+@@ -1997,8 +1997,10 @@ struct S_ACCESSPOINT {
      char supportedRates[128];
      char basicRates[128];
      char probeResponseRate[128];
+     uint32_t SAQueryRetryTimeout;             /* Time interval in TUs between consecutive SA Query Request retransmissions sent by the Access Point. */
+     uint32_t SAQueryMaxTimeout;               /* Maximum total duration in TUs that the Access Point will wait for a valid SA Query Response from a client */
 +    uint32_t htMcsNssSet;                     /* HT MCS NSS bitmask: 0=hw default, 1-0xffffffff=disable specific HT MCS rates */
 +    uint16_t vhtMcsNssSet;                    /* VHT MCS NSS bitmask: 0=hw default, 1-0xffff=disable specific VHT MCS rates */
  };
  
- typedef struct SWL_PACKED {
+ typedef struct {
 diff --git a/odl/wld_accesspoint.odl b/odl/wld_accesspoint.odl
 index de2d2f0..20d543f 100644
 --- a/odl/wld_accesspoint.odl

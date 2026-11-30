@@ -1,0 +1,502 @@
+From ea7e71f0d6abc3375142c2992d1db69a166605ff Mon Sep 17 00:00:00 2001
+From: Atchaya R <ratchaya@qti.qualcomm.com>
+Date: Wed, 18 Nov 2026 11:38:47 +0530
+Subject: [PATCH] pwhm: add support for MAPC features
+
+Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
+---
+ include/wld/wld.h                  |   3 +
+ include/wld/wld_wpaCtrl_events.h   |   8 ++
+ odl/wld_accesspoint.odl            | 144 ++++++++++++++++------
+ src/Plugin/wifiGen_eventHandlers.c |  31 +++++
+ src/nl80211/wld_hostapd_cfgFile.c  |  48 ++++++++
+ src/wld_accesspoint.c              | 191 +++++++++++++++++++++++++++--
+ 6 files changed, 380 insertions(+), 45 deletions(-)
+
+--- a/include/wld/wld.h
++++ b/include/wld/wld.h
+@@ -2172,6 +2172,9 @@ struct S_ACCESSPOINT {
+     uint32_t chanUtilAvgPeriod;     /* Channel Utilization Averaging Period in TUs (only used when qbssEnable=true) */
+     bool mloAddDeauthPending;       /* Restore temporary broadcast_deauth override after BSS ADD */
+     bool mloAddDeauthValue;         /* Original broadcast_deauth policy (hostapd defaults to true) */
++    /* MAPC (Multi-AP Coordination Protocol) state */
++    bool mapcEnabled;              /* MAPC enabled for this AP (DM: MAPC.Enable) */
++    bool mapcDisableOffchanTx;     /* Disable off-channel TX for MAPC Public Action frames */
+ };
+ 
+ typedef struct SWL_PACKED {
+--- a/include/wld/wld_wpaCtrl_events.h
++++ b/include/wld/wld_wpaCtrl_events.h
+@@ -72,6 +72,14 @@
+ 
+ #define WPA_MSG_LEVEL_INFO "<3>"
+ 
++/* MAPC (Multi-AP Coordination Protocol) event strings sent by hostapd via wpa_msg */
++#define WPA_EVENT_MAPC_NEGOTIATION_COMPLETE  "MAPC-NEGOTIATION-COMPLETE"
++#define WPA_EVENT_MAPC_NEGOTIATION_FAILED    "MAPC-NEGOTIATION-FAILED"
++#define WPA_EVENT_MAPC_PEER_ADDED            "MAPC-PEER-ADDED"
++#define WPA_EVENT_MAPC_PEER_REMOVED          "MAPC-PEER-REMOVED"
++#define WPA_EVENT_MAPC_TEARDOWN_COMPLETE     "MAPC-TEARDOWN-COMPLETE"
++#define WPA_EVENT_MAPC_DISCOVERY_COMPLETE    "MAPC-DISCOVERY-COMPLETE"
++
+ typedef struct {
+     uint8_t opclass;
+     uint8_t channel;
+--- a/odl/wld_accesspoint.odl
++++ b/odl/wld_accesspoint.odl
+@@ -3278,7 +3278,8 @@ define rrm_t{
+ 		 * Provides configuration, commands, and events for MAPC operation
+ 		 * on this BSS (AccessPoint instance).
+ 		 */
+-		object MAPC {
++		%persistent object MAPC {
++			on event "*" call wld_ap_setMAPCConf_ocf;
+ 
+ 			/** Fired when a MAPC-DISCOVERY-REPORT event is received on this BSS. */
+ 			event 'MAPCDiscoveryReport!';
+@@ -3286,6 +3287,16 @@ define rrm_t{
+ 			/** Fired when a MAPC-NEGOTIATION-STATUS event is received on this BSS. */
+ 			event 'MAPCNegotiationStatus!';
+ 
++			/**
++			 * Enable MAPC (Multi-AP Coordination) on this BSS.
++			 * Master switch. Together with EnableCoordinatedTDMA=true it makes
++			 * hostapd restart with mapc_cotdma_enable=1 so MAPC Discovery and
++			 * Co-TDMA negotiation run. Both APs must have both set.
++			 */
++			%persistent bool Enable {
++				default false;
++			}
++
+ 			/** Enable Coordinated Beamforming (BF) for this BSS. */
+ 			%persistent bool EnableCoordinatedBF {
+ 				default false;
+@@ -3296,11 +3307,33 @@ define rrm_t{
+ 				default false;
+ 			}
+ 
+-			/** Enable Coordinated TDMA for this BSS. */
++			/** Enable Coordinated TDMA for this BSS (needs Enable=true). */
+ 			%persistent bool EnableCoordinatedTDMA {
+ 				default false;
+ 			}
+ 
++			/**
++			 * Negotiation mode (mapc_negotiation_mode).
++			 * Auto   = hostapd negotiates automatically after discovery (default).
++			 * Manual = negotiation only starts via TriggerNegotiation().
++			 * Written to hostapd.conf (Manual only) and applied via SET at runtime.
++			 */
++			%persistent string NegotiationMode {
++				default "Auto";
++				on action validate call check_enum ["Auto", "Manual"];
++			}
++
++			/**
++			 * Discovery mode (mapc_discovery_mode).
++			 * Auto   = hostapd sends periodic discovery requests automatically (default).
++			 * Manual = periodic discovery disabled; use hostapd_cli to trigger manually.
++			 * Written to hostapd.conf (Manual only) and applied via SET at runtime.
++			 */
++			%persistent string DiscoveryMode {
++				default "Auto";
++				on action validate call check_enum ["Auto", "Manual"];
++			}
++
+ 			/** Enable Coordinated Restricted Target Wake Time (RTWT) for this BSS. */
+ 			%persistent bool EnableCoordinatedRTWT {
+ 				default false;
+@@ -3380,6 +3413,79 @@ define rrm_t{
+ 					uint32 ServiceInterval;
+ 				}
+ 			}
++
++			/**
++			 * Disable off-channel TX for MAPC Public Action frames.
++			 * When true, sends MAPC_DISABLE_OFFCHAN_TX 1 to hostapd.
++			 * Corresponds to hostapd commit eb1db5e51.
++			 */
++			%persistent bool DisableOffchanTx {
++				default false;
++			}
++
++			/**
++			 * MAPC discovery interval in seconds (mapc_disc_req_interval_sec).
++			 * 0 = use hostapd default (60s), nothing is written.
++			 * Written to hostapd.conf when >0 and applied via SET at runtime.
++			 */
++			%persistent uint32 DiscoveryInterval {
++				default 0;
++				on action validate call check_range { min = 0, max = 3600 };
++			}
++
++			/**
++			 * MAPC AP inactivity timeout in seconds (max_mapc_ap_inactivity).
++			 * 0 = use hostapd default (180s), nothing is written.
++			 * Written to hostapd.conf when >0 and applied via SET at runtime.
++			 */
++			%persistent uint32 MaxApInactivity {
++				default 0;
++				on action validate call check_range { min = 0, max = 86400 };
++			}
++
++			/**
++			 * Maximum number of coordinating APs (max_mapc_co_ap_peer).
++			 * 0 = use hostapd default (12), nothing is written.
++			 * Written to hostapd.conf when >0 and applied via SET at runtime.
++			 */
++			%persistent uint32 MaxCoordinatingAPs {
++				default 0;
++				on action validate call check_range { min = 0, max = 16 };
++			}
++
++			/**
++			 * Teardown Co-TDMA agreement with a specific peer.
++			 * Sends: SET_MAPC_STA <peer_bssid> cotdma=0
++			 * @param peer_bssid  Peer BSSID in xx:xx:xx:xx:xx:xx format.
++			 */
++			bool Teardown(%in %mandatory string peer_bssid);
++
++			/**
++			 * Get the MAPC valid co-AP peer list (GET_MAPC_VALID_COAP_LIST).
++			 * @return htable with the peer list.
++			 */
++			htable GetValidPeerList();
++
++			/**
++			 * Get MAPC peer parameters for a specific peer (GET_MAPC_PEER_PARAMS <mac>).
++			 * @param mac  Peer BSSID in xx:xx:xx:xx:xx:xx format.
++			 * @return htable with peer parameters.
++			 */
++			htable GetPeerParam(%in %mandatory string mac);
++
++			/**
++			 * Get current MAPC configuration from hostapd (GET_MAPC_CONFIGS).
++			 * @return htable with MAPC config fields.
++			 */
++			htable GetConfigs();
++
++			/* MAPC events fired when hostapd sends corresponding wpa_ctrl events */
++			event 'MAPCNegotiationComplete!';
++			event 'MAPCNegotiationFailed!';
++			event 'MAPCPeerAdded!';
++			event 'MAPCPeerRemoved!';
++			event 'MAPCTeardownComplete!';
++			event 'MAPCDiscoveryComplete!';
+ 		}
+ 
+ 	} /* object AccessPoint */
+--- a/src/Plugin/wifiGen_eventHandlers.c
++++ b/src/Plugin/wifiGen_eventHandlers.c
+@@ -67,6 +67,7 @@
+ #include "wifiGen_mld.h"
+ #include "wld/wld_wpaCtrlMngr.h"
+ #include "wld/wld_wpaCtrl_api.h"
++#include "wld/wld_wpaCtrl_events.h"
+ #include "wld/wld_rad_nl80211.h"
+ #include "wld/wld_ap_nl80211.h"
+ #include "wld/wld_dm_trans.h"
+@@ -373,6 +374,36 @@ static void s_wpaCtrlIfaceStdEvt(void* u
+             amxd_object_trigger_signal(pAP->pBus, scsEventName, &notifMap);
+             amxc_var_clean(&notifMap);
+         }
++        /* MAPC events: map hostapd event name → DM signal on MAPC sub-object */
++        if(strncmp(eventName, "MAPC-", 5) == 0) {
++            const char* mapcDmEvt = NULL;
++            if(swl_str_matches(eventName, WPA_EVENT_MAPC_NEGOTIATION_COMPLETE)) {
++                mapcDmEvt = "MAPCNegotiationComplete";
++            } else if(swl_str_matches(eventName, WPA_EVENT_MAPC_NEGOTIATION_FAILED)) {
++                mapcDmEvt = "MAPCNegotiationFailed";
++            } else if(swl_str_matches(eventName, WPA_EVENT_MAPC_PEER_ADDED)) {
++                mapcDmEvt = "MAPCPeerAdded";
++            } else if(swl_str_matches(eventName, WPA_EVENT_MAPC_PEER_REMOVED)) {
++                mapcDmEvt = "MAPCPeerRemoved";
++            } else if(swl_str_matches(eventName, WPA_EVENT_MAPC_TEARDOWN_COMPLETE)) {
++                mapcDmEvt = "MAPCTeardownComplete";
++            } else if(swl_str_matches(eventName, WPA_EVENT_MAPC_DISCOVERY_COMPLETE)) {
++                mapcDmEvt = "MAPCDiscoveryComplete";
++            }
++            if(mapcDmEvt != NULL) {
++                amxd_object_t* mapcObj = amxd_object_findf(pAP->pBus, "MAPC");
++                if(mapcObj != NULL) {
++                    amxc_var_t mapcEvtData;
++                    amxc_var_init(&mapcEvtData);
++                    amxc_var_set_type(&mapcEvtData, AMXC_VAR_ID_HTABLE);
++                    amxc_var_add_key(cstring_t, &mapcEvtData, "ifName", ifName);
++                    amxc_var_add_key(cstring_t, &mapcEvtData, "params", msgData);
++                    amxd_object_trigger_signal(mapcObj, mapcDmEvt, &mapcEvtData);
++                    amxc_var_clean(&mapcEvtData);
++                    SAH_TRACEZ_INFO(ME, "%s: MAPC event %s -> DM signal %s", ifName, eventName, mapcDmEvt);
++                }
++            }
++        }
+     } else if(debugIsEpPointer(pEP)) {
+         object = pEP->pBus;
+         if(strncmp(eventName, "DPP-", 4) == 0 &&
+--- a/src/nl80211/wld_hostapd_cfgFile.c
++++ b/src/nl80211/wld_hostapd_cfgFile.c
+@@ -2504,6 +2504,54 @@ void wld_hostapd_cfgFile_setVapConfig(T_
+         swl_mapCharFmt_addValInt32(vapConfigMap, "dfs_chan_recovery", 1);
+     }
+ 
++    /* MAPC: written when MAPC.Enable=1 and EnableCoordinatedTDMA=1.
++     *   mapc_cotdma_enable=1       → sets usr_bitmap Co-TDMA bit at BSS init (auto negotiation)
++     *   mapc_negotiation_mode=1    → only when NegotiationMode=Manual
++     *   mapc_disc_req_interval_sec → only when DiscoveryInterval>0 */
++    if(pAP->mapcEnabled && pAP->pBus) {
++        amxd_object_t* mapcObj = amxd_object_findf(pAP->pBus, "MAPC");
++        if(mapcObj != NULL) {
++            bool cotdmaEnabled = amxd_object_get_bool(mapcObj, "EnableCoordinatedTDMA", NULL);
++            if(cotdmaEnabled) {
++                /* Master switch: sets usr_bitmap bit 2 (Co-TDMA) during BSS init */
++                swl_mapCharFmt_addValInt32(vapConfigMap, "mapc_cotdma_enable", 1);
++                /* Manual mode only: hostapd waits for SET_MAPC_STA, else auto-negotiates */
++                char* negMode = amxd_object_get_cstring_t(mapcObj, "NegotiationMode", NULL);
++                if(swl_str_matches(negMode, "Manual")) {
++                    swl_mapCharFmt_addValInt32(vapConfigMap, "mapc_negotiation_mode", 1);
++                }
++                free(negMode);
++
++                /* Optional: discovery interval (0 = hostapd default 60s) */
++                uint32_t discInterval = amxd_object_get_uint32_t(mapcObj, "DiscoveryInterval", NULL);
++                if(discInterval > 0) {
++                    swl_mapCharFmt_addValInt32(vapConfigMap, "mapc_disc_req_interval_sec", (int32_t) discInterval);
++                }
++
++                /* Discovery mode: only write when Manual (0=auto is hostapd default) */
++                char* discMode = amxd_object_get_cstring_t(mapcObj, "DiscoveryMode", NULL);
++                if(swl_str_matches(discMode, "Manual")) {
++                    swl_mapCharFmt_addValInt32(vapConfigMap, "mapc_discovery_mode", 1);
++                }
++                free(discMode);
++
++                /* AP inactivity timeout (0 = hostapd default 180s) */
++                uint32_t inactTimeout = amxd_object_get_uint32_t(mapcObj, "MaxApInactivity", NULL);
++                if(inactTimeout > 0) {
++                    swl_mapCharFmt_addValInt32(vapConfigMap, "max_mapc_ap_inactivity", (int32_t) inactTimeout);
++                }
++
++                /* Max coordinating APs (0 = hostapd default 12) */
++                uint32_t maxCoAp = amxd_object_get_uint32_t(mapcObj, "MaxCoordinatingAPs", NULL);
++                if(maxCoAp > 0) {
++                    swl_mapCharFmt_addValInt32(vapConfigMap, "max_mapc_co_ap_peer", (int32_t) maxCoAp);
++                }
++
++                SAH_TRACEZ_INFO(ME, "%s: MAPC config written (cotdma=1)", pAP->alias);
++            }
++        }
++    }
++
+     // rnr standard config
+     bool isIEEE80211k = pAP->IEEE80211kEnable && pAP->pRadio->IEEE80211kSupported;
+     bool rnrCfgStd = isIEEE80211k && (wld_ap_getDiscoveryMethod(pAP) == M_AP_DM_RNR);
+--- a/src/wld_accesspoint.c
++++ b/src/wld_accesspoint.c
+@@ -4546,18 +4546,16 @@ amxd_status_t _TriggerNegotiation(amxd_o
+     ASSERTI_TRUE(pAP->wpaCtrlInterface && wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface),
+                  amxd_status_ok, ME, "%s: wpaCtrl not ready", pAP->alias);
+ 
+-    /* hostapd requires mapc_negotiation_mode=1 before SET_MAPC_STA can be used */
+-    wld_wpaCtrl_sendCmdCheckResponse(pAP->wpaCtrlInterface, "SET mapc_negotiation_mode 1", "OK");
+-
+-    /* hostapd requires mapc_cotdma_enable=1 when cotdma=1 */
+-    if(cotdma) {
+-        wld_wpaCtrl_sendCmdCheckResponse(pAP->wpaCtrlInterface, "SET mapc_cotdma_enable 1", "OK");
+-    }
+-
++    /* mapc_negotiation_mode / mapc_cotdma_enable come from the hostapd config,
++     * written when MAPC.Enable and EnableCoordinatedTDMA are set. */
+     char cmd[256] = {0};
+     snprintf(cmd, sizeof(cmd), "SET_MAPC_STA %s cotdma=%d", peer_bssid, cotdma ? 1 : 0);
+     SAH_TRACEZ_INFO(ME, "%s: MAPC TriggerNegotiation: %s", pAP->alias, cmd);
+-    bool ok = wld_wpaCtrl_sendCmdCheckResponse(pAP->wpaCtrlInterface, cmd, "OK");
++    /* hostapd replies "OK Co-TDMA negotiation initiated" — check prefix, not exact match */
++    char reply[256] = {0};
++    swl_rc_ne rc = wld_wpaCtrl_sendCmdFmtGetResponse(pAP->wpaCtrlInterface, reply, sizeof(reply), "%s", cmd);
++    bool ok = (rc == SWL_RC_OK) && (strncmp(reply, "OK", 2) == 0);
++    SAH_TRACEZ_INFO(ME, "%s: MAPC TriggerNegotiation reply: '%s' ok=%d", pAP->alias, reply, ok);
+     amxc_var_set(bool, ret, ok);
+     return amxd_status_ok;
+ }
+@@ -4654,6 +4652,181 @@ amxd_status_t _SetCoTDMAE2EConfig(amxd_o
+     return amxd_status_ok;
+ }
+ 
++/** _Teardown: sends SET_MAPC_STA <peer_bssid> cotdma=0 to tear down Co-TDMA agreement */
++amxd_status_t _Teardown(amxd_object_t* object,
++                         amxd_function_t* func _UNUSED,
++                         amxc_var_t* args,
++                         amxc_var_t* retval) {
++    T_AccessPoint* pAP = s_apFromMAPCObj(object);
++    ASSERT_NOT_NULL(pAP, amxd_status_unknown_error, ME, "No AP mapped");
++
++    const char* peer_bssid = amxc_var_constcast(cstring_t,
++        amxc_var_get_key(args, "peer_bssid", AMXC_VAR_FLAG_DEFAULT));
++    ASSERTI_NOT_NULL(peer_bssid, amxd_status_invalid_value, ME, "%s: missing peer_bssid", pAP->alias);
++    ASSERTI_TRUE(pAP->wpaCtrlInterface && wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface),
++                 amxd_status_ok, ME, "%s: wpaCtrl not ready", pAP->alias);
++
++    char cmd[256] = {0};
++    snprintf(cmd, sizeof(cmd), "SET_MAPC_STA %s cotdma=0", peer_bssid);
++    SAH_TRACEZ_INFO(ME, "%s: MAPC Teardown: %s", pAP->alias, cmd);
++    /* hostapd replies "OK ..." — check prefix */
++    char reply[256] = {0};
++    swl_rc_ne rc = wld_wpaCtrl_sendCmdFmtGetResponse(pAP->wpaCtrlInterface, reply, sizeof(reply), "%s", cmd);
++    bool ok = (rc == SWL_RC_OK) && (strncmp(reply, "OK", 2) == 0);
++    SAH_TRACEZ_INFO(ME, "%s: MAPC Teardown reply: '%s' ok=%d", pAP->alias, reply, ok);
++    amxc_var_set(bool, retval, ok);
++    return amxd_status_ok;
++}
++
++/** _GetValidPeerList: send GET_MAPC_VALID_COAP_LIST to hostapd, return result as htable */
++amxd_status_t _GetValidPeerList(amxd_object_t* object,
++                                  amxd_function_t* func _UNUSED,
++                                  amxc_var_t* args _UNUSED,
++                                  amxc_var_t* retval) {
++    T_AccessPoint* pAP = s_apFromMAPCObj(object);
++    ASSERT_NOT_NULL(pAP, amxd_status_unknown_error, ME, "No AP mapped");
++    ASSERTI_TRUE(pAP->wpaCtrlInterface && wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface),
++                 amxd_status_ok, ME, "%s: wpaCtrl not ready", pAP->alias);
++    char reply[2048] = {0};
++    swl_rc_ne rc = wld_wpaCtrl_sendCmdFmtGetResponse(pAP->wpaCtrlInterface, reply, sizeof(reply),
++                                                      "GET_MAPC_VALID_COAP_LIST");
++    amxc_var_set_type(retval, AMXC_VAR_ID_HTABLE);
++    amxc_var_add_key(cstring_t, retval, "peer_list", (rc == SWL_RC_OK) ? reply : "FAIL");
++    return amxd_status_ok;
++}
++
++/** _GetPeerParam: send GET_MAPC_PEER_PARAMS <mac> to hostapd, return result as htable */
++amxd_status_t _GetPeerParam(amxd_object_t* object,
++                              amxd_function_t* func _UNUSED,
++                              amxc_var_t* args,
++                              amxc_var_t* retval) {
++    T_AccessPoint* pAP = s_apFromMAPCObj(object);
++    ASSERT_NOT_NULL(pAP, amxd_status_unknown_error, ME, "No AP mapped");
++
++    const char* mac = amxc_var_constcast(cstring_t,
++        amxc_var_get_key(args, "mac", AMXC_VAR_FLAG_DEFAULT));
++    ASSERTI_NOT_NULL(mac, amxd_status_invalid_value, ME, "%s: missing mac", pAP->alias);
++    ASSERTI_TRUE(pAP->wpaCtrlInterface && wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface),
++                 amxd_status_ok, ME, "%s: wpaCtrl not ready", pAP->alias);
++
++    char reply[4096] = {0};
++    swl_rc_ne rc = wld_wpaCtrl_sendCmdFmtGetResponse(pAP->wpaCtrlInterface, reply, sizeof(reply),
++                                                      "GET_MAPC_PEER_PARAMS %s", mac);
++    amxc_var_set_type(retval, AMXC_VAR_ID_HTABLE);
++    amxc_var_add_key(cstring_t, retval, "peer_params", (rc == SWL_RC_OK) ? reply : "FAIL");
++    return amxd_status_ok;
++}
++
++/** _GetConfigs: send GET_MAPC_CONFIGS to hostapd, return result as htable */
++amxd_status_t _GetConfigs(amxd_object_t* object,
++                            amxd_function_t* func _UNUSED,
++                            amxc_var_t* args _UNUSED,
++                            amxc_var_t* retval) {
++    T_AccessPoint* pAP = s_apFromMAPCObj(object);
++    ASSERT_NOT_NULL(pAP, amxd_status_unknown_error, ME, "No AP mapped");
++    ASSERTI_TRUE(pAP->wpaCtrlInterface && wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface),
++                 amxd_status_ok, ME, "%s: wpaCtrl not ready", pAP->alias);
++    char reply[2048] = {0};
++    swl_rc_ne rc = wld_wpaCtrl_sendCmdFmtGetResponse(pAP->wpaCtrlInterface, reply, sizeof(reply),
++                                                      "GET_MAPC_CONFIGS");
++    amxc_var_set_type(retval, AMXC_VAR_ID_HTABLE);
++    amxc_var_add_key(cstring_t, retval, "configs", (rc == SWL_RC_OK) ? reply : "FAIL");
++    return amxd_status_ok;
++}
++
++/** s_setMAPCConf_ocf: objChangedCb for MAPC sub-object parameter changes */
++static void s_setMAPCConf_ocf(void* priv _UNUSED, amxd_object_t* object,
++                               const amxc_var_t* const newParamValues) {
++    T_AccessPoint* pAP = s_apFromMAPCObj(object);
++    ASSERTS_NOT_NULL(pAP, , ME, "No AP mapped");
++
++    /* Enable / EnableCoordinatedTDMA are read by hostapd at BSS init only: regenerate config and restart */
++    bool enable = amxd_object_get_bool(object, "Enable", NULL);
++    bool cfgChanged = (enable != pAP->mapcEnabled) ||
++        (amxc_var_get_key(newParamValues, "EnableCoordinatedTDMA", AMXC_VAR_FLAG_DEFAULT) != NULL);
++    pAP->mapcEnabled = enable;
++    if(cfgChanged) {
++        wld_rad_doSync(pAP->pRadio);
++    }
++
++    /* NegotiationMode needs no restart: apply at runtime (config keeps it across restarts) */
++    if(pAP->mapcEnabled && pAP->wpaCtrlInterface && wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface) &&
++       (amxc_var_get_key(newParamValues, "NegotiationMode", AMXC_VAR_FLAG_DEFAULT) != NULL)) {
++        char* negMode = amxd_object_get_cstring_t(object, "NegotiationMode", NULL);
++        wld_wpaCtrl_sendCmdFmtCheckResponse(pAP->wpaCtrlInterface, "OK",
++                                            "SET mapc_negotiation_mode %d", swl_str_matches(negMode, "Manual") ? 1 : 0);
++        free(negMode);
++    }
++
++    /* DiscoveryInterval needs no restart: apply at runtime (config picks it up on next start) */
++    if(pAP->mapcEnabled && pAP->wpaCtrlInterface && wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface) &&
++       (amxc_var_get_key(newParamValues, "DiscoveryInterval", AMXC_VAR_FLAG_DEFAULT) != NULL)) {
++        uint32_t interval = amxd_object_get_uint32_t(object, "DiscoveryInterval", NULL);
++        if(interval > 0) {
++            wld_wpaCtrl_sendCmdFmtCheckResponse(pAP->wpaCtrlInterface, "OK",
++                                                "SET mapc_disc_req_interval_sec %u", interval);
++        }
++    }
++
++    /* DiscoveryMode needs no restart: apply at runtime */
++    if(pAP->mapcEnabled && pAP->wpaCtrlInterface && wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface) &&
++       (amxc_var_get_key(newParamValues, "DiscoveryMode", AMXC_VAR_FLAG_DEFAULT) != NULL)) {
++        char* discMode = amxd_object_get_cstring_t(object, "DiscoveryMode", NULL);
++        wld_wpaCtrl_sendCmdFmtCheckResponse(pAP->wpaCtrlInterface, "OK",
++                                            "SET mapc_discovery_mode %d",
++                                            swl_str_matches(discMode, "Manual") ? 1 : 0);
++        free(discMode);
++    }
++
++    /* MaxApInactivity needs no restart: apply at runtime */
++    if(pAP->mapcEnabled && pAP->wpaCtrlInterface && wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface) &&
++       (amxc_var_get_key(newParamValues, "MaxApInactivity", AMXC_VAR_FLAG_DEFAULT) != NULL)) {
++        uint32_t inact = amxd_object_get_uint32_t(object, "MaxApInactivity", NULL);
++        if(inact > 0) {
++            wld_wpaCtrl_sendCmdFmtCheckResponse(pAP->wpaCtrlInterface, "OK",
++                                                "SET max_mapc_ap_inactivity %u", inact);
++        }
++    }
++
++    /* MaxCoordinatingAPs needs no restart: apply at runtime */
++    if(pAP->mapcEnabled && pAP->wpaCtrlInterface && wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface) &&
++       (amxc_var_get_key(newParamValues, "MaxCoordinatingAPs", AMXC_VAR_FLAG_DEFAULT) != NULL)) {
++        uint32_t maxCoAp = amxd_object_get_uint32_t(object, "MaxCoordinatingAPs", NULL);
++        if(maxCoAp > 0) {
++            wld_wpaCtrl_sendCmdFmtCheckResponse(pAP->wpaCtrlInterface, "OK",
++                                                "SET max_mapc_co_ap_peer %u", maxCoAp);
++        }
++    }
++
++    /* Handle DisableOffchanTx change (MAPC_DISABLE_OFFCHAN_TX) */
++    bool disableOffchanTx = amxd_object_get_bool(object, "DisableOffchanTx", NULL);
++    if(disableOffchanTx != pAP->mapcDisableOffchanTx) {
++        pAP->mapcDisableOffchanTx = disableOffchanTx;
++        if(pAP->mapcEnabled && pAP->wpaCtrlInterface &&
++           wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface)) {
++            char cmd[8] = {0};
++            snprintf(cmd, sizeof(cmd), "%d", disableOffchanTx ? 1 : 0);
++            wld_wpaCtrl_sendCmdFmtGetResponse(pAP->wpaCtrlInterface, NULL, 0,
++                                               "MAPC_DISABLE_OFFCHAN_TX %s", cmd);
++        }
++    }
++
++    /* Discovery runs automatically via mapc_init() on hostapd start.
++     * TriggerNegotiation() only sends SET_MAPC_STA at negotiation time. */
++}
++
++SWLA_DM_HDLRS(sMAPCDmHdlrs,
++              ARR(),
++              .objChangedCb = s_setMAPCConf_ocf,
++              );
++
++/** _wld_ap_setMAPCConf_ocf: event handler for MAPC sub-object changes */
++void _wld_ap_setMAPCConf_ocf(const char* const sig_name,
++                              const amxc_var_t* const data,
++                              void* const priv) {
++    swla_dm_procObjEvtOfLocalDm(&sMAPCDmHdlrs, sig_name, data, priv);
++}
++
+ void _wld_ap_setConf_ocf(const char* const sig_name,
+                          const amxc_var_t* const data,
+                          void* const priv) {

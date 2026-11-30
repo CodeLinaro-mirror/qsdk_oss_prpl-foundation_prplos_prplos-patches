@@ -103,7 +103,7 @@ diff --git a/src/nl80211/wld_rad_hostapd_api.c b/src/nl80211/wld_rad_hostapd_api
 diff --git a/src/Plugin/wifiGen_eventHandlers.c b/src/Plugin/wifiGen_eventHandlers.c
 --- a/src/Plugin/wifiGen_eventHandlers.c
 +++ b/src/Plugin/wifiGen_eventHandlers.c
-@@ -677,2 +677,5 @@ static void s_mngrReadyCb(void* userData, char* ifName, bool isReady) {
+@@ -677,3 +677,6 @@ static void s_mngrReadyCb(void* userData, char* ifName, bool isReady) {
          }
          CALL_SECDMN_MGR_EXT(pRad->hostapd, fSyncOnRadioUp, ifName, isRadReady);
 +        if(wld_rad_is_6ghz(pRad)) {

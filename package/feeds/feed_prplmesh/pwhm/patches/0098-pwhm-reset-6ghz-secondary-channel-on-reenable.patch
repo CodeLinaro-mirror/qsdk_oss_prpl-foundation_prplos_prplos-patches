@@ -16,7 +16,7 @@ Signed-off-by: Nikhil Gurram <nikhgurr@qti.qualcomm.com>
 
 --- a/src/nl80211/wld_rad_hostapd_api.c
 +++ b/src/nl80211/wld_rad_hostapd_api.c
-@@ -455,6 +455,21 @@
+@@ -477,6 +477,21 @@
      wld_wpaCtrlMngr_t* pMgr = wld_secDmn_getWpaCtrlMgr(pR->hostapd);
      wld_wpaCtrlInterface_t* pIface = wld_wpaCtrlMngr_getDefaultInterface(pMgr);
      ASSERT_NOT_NULL(pIface, SWL_RC_ERROR, ME, "%s: hostapd has no wpactrl iface ready", pR->Name);
@@ -30,11 +30,11 @@ Signed-off-by: Nikhil Gurram <nikhgurr@qti.qualcomm.com>
 +             * channel/op_class without changing HE/EHT width or requiring a
 +             * restart. The trailing space encodes the empty SET value.
 +             * Do not clear the offset of an already active/starting interface. */
-+            bool reset = wld_wpaCtrl_sendCmdCheckResponseExt(pIface, "SET ht_capab ", "OK", 5000);
++            bool reset = wld_wpaCtrl_sendCmdCheckResponseExt(pIface, "SET ht_capab ", WLD_WPACTRL_REPLY_OK, 5000);
 +            ASSERTS_TRUE(reset, SWL_RC_ERROR, ME, "%s: resetting 6GHz secondary channel failed",
 +                         wld_wpaCtrlInterface_getName(pIface));
 +        }
 +    }
-     bool ret = wld_wpaCtrl_sendCmdCheckResponseExt(pIface, "ENABLE", "OK", 5000);
+     bool ret = wld_wpaCtrl_sendCmdCheckResponseExt(pIface, "ENABLE", WLD_WPACTRL_REPLY_OK, 5000);
      ASSERTS_TRUE(ret, SWL_RC_ERROR, ME, "%s: enabling failed", wld_wpaCtrlInterface_getName(pIface));
      return SWL_RC_OK;

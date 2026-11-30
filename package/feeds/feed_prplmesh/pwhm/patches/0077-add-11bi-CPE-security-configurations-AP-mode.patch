@@ -189,10 +189,10 @@ Signed-off-by: Karteek E <karte@qti.qualcomm.com>
  		/** This object contains parameters related to MAC-address based filtering for this access point.  */
 --- a/src/ApMgt/wld_ap_security.c
 +++ b/src/ApMgt/wld_ap_security.c
-@@ -561,6 +561,35 @@
-             pAP->encryptionModeEnabled = swl_conv_charToEnum(newMode, cstr_AP_EncryptionMode, APEMI_MAX, APEMI_DEFAULT);
-         } else if(swl_str_matches(pname, "SPPAmsdu")) {
-             pAP->sppAmsdu = amxc_var_dyncast(int32_t, newValue);
+@@ -565,6 +565,35 @@
+             pAP->SAQueryRetryTimeout = amxc_var_dyncast(uint32_t, newValue);
+         } else if(swl_str_matches(pname, "SAQueryMaxTimeout")) {
+             pAP->SAQueryMaxTimeout = amxc_var_dyncast(uint32_t, newValue);
 +        } else if(swl_str_matches(pname, "EPPKE")) {
 +            pAP->eppke = amxc_var_dyncast(bool, newValue);
 +        } else if(swl_str_matches(pname, "AssocFrameEncryption")) {
@@ -329,7 +329,7 @@ Signed-off-by: Karteek E <karte@qti.qualcomm.com>
          amxd_trans_set_bool(&trans, "Enable", pAP->DPP_Enable);
 --- a/src/nl80211/wld_hostapd_cfgFile.c
 +++ b/src/nl80211/wld_hostapd_cfgFile.c
-@@ -1647,11 +1647,15 @@
+@@ -1660,13 +1660,17 @@
      }
      case SWL_SECURITY_APMODE_WPA3_P_TM:
      case SWL_SECURITY_APMODE_WPA2_WPA3_P: {
@@ -337,12 +337,14 @@ Signed-off-by: Karteek E <karte@qti.qualcomm.com>
 +            mfp = SWL_SECURITY_MFPMODE_REQUIRED;
 +        }
          swl_mapChar_add(vapConfigMap, "wpa", "2");
--        swl_mapCharFmt_addValStr(vapConfigMap, "wpa_key_mgmt", "%s%s%s",
-+        swl_mapCharFmt_addValStr(vapConfigMap, "wpa_key_mgmt", "%s%s%s%s",
+-        swl_mapCharFmt_addValStr(vapConfigMap, "wpa_key_mgmt", "%s%s%s%s%s",
++        swl_mapCharFmt_addValStr(vapConfigMap, "wpa_key_mgmt", "%s%s%s%s%s%s",
                                   ((mfp != SWL_SECURITY_MFPMODE_REQUIRED) ? "WPA-PSK " : ""),
                                   ((mfp == SWL_SECURITY_MFPMODE_REQUIRED) ? "WPA-PSK-SHA256 " : ""),
--                                 (enableVap11be ? "SAE SAE-EXT-KEY" : "SAE"));
-+                                 (enableVap11be ? "SAE SAE-EXT-KEY" : "SAE"),
+                                  (enableVap11be ? "SAE SAE-EXT-KEY" : "SAE"),
+                                  (pAP->IEEE80211rEnable ? " FT-PSK FT-SAE" : ""),
+-                                 (pAP->IEEE80211rEnable && enableVap11be ? " FT-SAE-EXT-KEY" : ""));
++                                 (pAP->IEEE80211rEnable && enableVap11be ? " FT-SAE-EXT-KEY" : ""),
 +                                 (pAP->eppke ? " EPPKE" : ""));
          swl_mapChar_add(vapConfigMap, "wpa_pairwise", enableVap11be ? "CCMP GCMP-256" : "CCMP");
          swl_mapChar_add(vapConfigMap, "rsn_pairwise", enableVap11be ? "CCMP GCMP-256" : "CCMP");
