@@ -18,10 +18,10 @@ Signed-off-by: Kartheek E <karte@qti.qualcomm.com>
 
 --- a/odl/wld_radio.odl
 +++ b/odl/wld_radio.odl
-@@ -4033,6 +4033,26 @@
- 				 */
- 				%read-only bool TIDLinkMapNegotiation;
- 			}
+@@ -4124,6 +4124,26 @@
+ 			 * Indicates if Stream Classification Service (SCS) is supported.
+ 			 */
+ 			%read-only bool SCSSupport;
 +
 +			%read-only object WiFi8APRole{
 +				%read-only bool NPCAConfigurationSupport;
