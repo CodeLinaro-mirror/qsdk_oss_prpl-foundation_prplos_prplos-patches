@@ -48,6 +48,17 @@ index 3f54d37..d4efd0d 100644
      }
      if(enableRad11n) {
          if(wld_channel_hasChannelWidthCovered(tgtChspec, SWL_BW_40MHZ)) {
+@@ -449,6 +457,8 @@ void wld_hostapd_cfgFile_setRadioConfig(T_Radio* pRad, swl_mapChar_t* radConfigM
+     bool muMimo = (pRad->multiUserMIMOSupported && pRad->multiUserMIMOEnabled);
+-    if(SWL_BIT_IS_SET(pRad->supportedStandards, SWL_RADSTD_AC)) {
+-        swl_mapCharFmt_addValInt32(radConfigMap, "ieee80211ac", enableRad11ac);
++    if(enableRad11ac) {
++        swl_mapCharFmt_addValInt32(radConfigMap, "ieee80211ac", 1);
++    } else {
++        swl_mapCharFmt_addValInt32(radConfigMap, "ieee80211ac", 0);
+     }
+     if(enableRad11ac) {
+         if(pChWId) {
 @@ -526,6 +534,130 @@ void wld_hostapd_cfgFile_setRadioConfig(T_Radio* pRad, swl_mapChar_t* radConfigM
              }
          }
@@ -228,7 +239,7 @@ index 3f54d37..d4efd0d 100644
          bool enableShPreamble = (pRad->preambleType == PREAMBLE_TYPE_LONG) ? 0 : 1;
          swl_mapCharFmt_addValStr(radConfigMap, "preamble", "%u", enableShPreamble);
      }
-@@ -913,6 +1088,34 @@ void wld_hostapd_cfgFile_setRadioConfig(T_Radio* pRad, swl_mapChar_t* radConfigM
+@@ -913,6 +1088,38 @@ void wld_hostapd_cfgFile_setRadioConfig(T_Radio* pRad, swl_mapChar_t* radConfigM
                              bgCacEnable ? 1 : 0, bwReduceEnable ? 1 : 0);
          }
      }
@@ -237,7 +248,11 @@ index 3f54d37..d4efd0d 100644
 +        swl_mapCharFmt_addValInt32(radConfigMap, "vht_oper_chwidth", 0);
 +        swl_mapCharFmt_addValInt32(radConfigMap, "vht_oper_centr_freq_seg0_idx", 3);
 +        swl_mapCharFmt_addValInt32(radConfigMap, "he_mu_beamformer", 1);
-+        swl_mapCharFmt_addValInt32(radConfigMap, "ieee80211ac", 1);
++        if(enableRad11ax || enableRad11be || enableRad11bn) {
++            swl_mapCharFmt_addValInt32(radConfigMap, "ieee80211ac", 1);
++        } else {
++            swl_mapCharFmt_addValInt32(radConfigMap, "ieee80211ac", 0);
++        }
 +        swl_mapCharFmt_addValInt32(radConfigMap, "eht_su_beamformer", 1);
 +        swl_mapCharFmt_addValInt32(radConfigMap, "eht_mu_beamformer", 1);
 +        swl_mapCharFmt_addValInt32(radConfigMap, "eht_su_beamformee", 1);
