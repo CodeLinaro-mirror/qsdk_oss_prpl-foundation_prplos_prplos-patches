@@ -1,0 +1,593 @@
+From: Dheeraj Kaniyala Melinapanja <dkaniyal@qti.qualcomm.com>
+Subject: [PATCH] pwhm: add tr181 Airtime Fairness (ATF) data model support
+
+Drive the hostapd ATF offload engine (atf_offload) from the data model, at
+radio, SSID and station level.
+
+Radio:
+- WiFi.Radio.{i}.AirtimeFairnessEnabled is mapped on hostapd: atf_offload
+  and commitatf are written in the radio config (only when the hostapd
+  binary supports atf_offload). The ATF engine is created when hostapd
+  starts, so hostapd is restarted when ATF is enabled and the engine is
+  missing (detected with a "ATF_OFFLOAD commitatf 1" probe). Disabling
+  sends "ATF_OFFLOAD commitatf 0" at runtime.
+
+SSID (WiFi.SSID.{i}):
+- ATFEnable (persistent, default true): ATF applies to the SSID when it is
+  set and the radio AirtimeFairnessEnabled is true; otherwise the SSID
+  rules are removed and the configured values are kept.
+- SetATF (persistent, 0..100): airtime of the SSID, shared by its stations
+  (addssid). The total of the SSIDs of a radio can not exceed 100.
+- FlushATFTable: removes the ATF rules of the SSID and resets its SetATF
+  and the SetStaATF of its stations to 0. It returns to false once done.
+
+AssociatedDevice (WiFi.AccessPoint.{i}.AssociatedDevice.{j}):
+- SetStaATF (0..100): percentage of the SSID airtime of the station
+  (addsta, delsta for 0). The total of the stations of an access point can
+  not exceed 100.
+
+The data model is the source of truth. The commands are sent through the
+hostapd ctrl interface ("ATF_OFFLOAD <cmd>"), and a "FAIL" reply is treated
+as an error.
+
+Signed-off-by: Dheeraj Kaniyala Melinapanja <dkaniyal@qti.qualcomm.com>
+---
+ include_priv/Plugin/wifiGen_rad.h  |   1 +
+ src/Plugin/wifiGen.c               |   1 +
+ src/Plugin/wifiGen_rad.c           |  57 +++++++
+ src/Plugin/wifiGen_hapd.c          |   1 +
+ src/nl80211/wld_hostapd_cfgFile.c  |  10 +
+ include/wld/wld_accesspoint.h      |   7 +
+ odl/wld_accesspoint.odl            |  10 +
+ odl/wld_ssid.odl                   |  28 +++
+ src/ApMgt/wld_ap_atf.c             | 274 +++++++++++++++++++++++++++++++++++++
+ src/Plugin/wifiGen_eventHandlers.c |   7 +
+ src/wld_assocdev.c                 |   4 +
+ src/wld_ssid.c                     |   3 +
+ 12 files changed, 403 insertions(+)
+ create mode 100644 src/ApMgt/wld_ap_atf.c
+
+diff --git a/include_priv/Plugin/wifiGen_rad.h b/include_priv/Plugin/wifiGen_rad.h
+--- a/include_priv/Plugin/wifiGen_rad.h
++++ b/include_priv/Plugin/wifiGen_rad.h
+@@ -84,6 +84,7 @@
+ int wifiGen_rad_sync(T_Radio* pRad, int set);
+ int wifiGen_rad_restart(T_Radio* pRad, int set);
+ int wifiGen_rad_refresh(T_Radio* pRad, int set);
++int wifiGen_rad_airtimeFairness(T_Radio* pRad, int val, int set);
+ int wifiGen_rad_toggle(T_Radio* pRad, int set);
+ swl_rc_ne wifiGen_rad_regDomain(T_Radio* pRad, char* val, int bufsize, int set);
+ int wifiGen_rad_txpow(T_Radio* pRad, int val, int set);
+diff --git a/src/Plugin/wifiGen.c b/src/Plugin/wifiGen.c
+--- a/src/Plugin/wifiGen.c
++++ b/src/Plugin/wifiGen.c
+@@ -134,6 +134,7 @@
+     fta.mfn_wrad_antennactrl = wifiGen_rad_antennactrl;
+     fta.mfn_wrad_stamode = wifiGen_rad_staMode;
+     fta.mfn_wrad_supstd = wifiGen_rad_supstd;
++    fta.mfn_wrad_airtimefairness = wifiGen_rad_airtimeFairness;
+     fta.mfn_wrad_stats = wifiGen_rad_stats;
+     fta.mfn_wrad_fsm_delay_commit = wifiGen_rad_delayedCommitUpdate;
+     fta.mfn_wrad_start_scan = wld_rad_nl80211_startScan;
+diff --git a/src/Plugin/wifiGen_rad.c b/src/Plugin/wifiGen_rad.c
+--- a/src/Plugin/wifiGen_rad.c
++++ b/src/Plugin/wifiGen_rad.c
+@@ -79,6 +79,7 @@
+ #include "wld/wld_assocdev.h"
+ #include "wld/wld_sensing.h"
+ #include "wld/wld_secDmn.h"
++#include "wld/wld_wpaCtrlMngr.h"
+ #include "wifiGen_rad.h"
+ #include "wifiGen_hapd.h"
+ #include "wifiGen_events.h"
+@@ -929,6 +930,62 @@
+     return SWL_RC_OK;
+ }
+ 
++/*
++ * @brief send the QCA ATF offload "commitatf" command to the running hostapd
++ *
++ */
++static swl_rc_ne s_sendAtfCommit(T_Radio* pRad, bool enable) {
++    wld_wpaCtrlInterface_t* pIface = wld_wpaCtrlMngr_getFirstReadyInterface(wld_secDmn_getWpaCtrlMgr(pRad->hostapd));
++    ASSERTS_NOT_NULL(pIface, SWL_RC_INVALID_STATE, ME, "%s: hostapd has no wpactrl iface ready", pRad->Name);
++    char reply[128] = {0};
++    swl_rc_ne rc = wld_wpaCtrl_sendCmdFmtGetResponse(pIface, reply, sizeof(reply), "ATF_OFFLOAD commitatf %d", enable);
++    SAH_TRACEZ_INFO(ME, "%s: ATF_OFFLOAD commitatf %d => rc:%d reply:%s", pRad->Name, enable, rc, reply);
++    /* the wpa_ctrl sync API returns OK for any reply: hostapd rejects with a "FAIL" reply */
++    if((rc == SWL_RC_OK) && (strncmp(reply, "FAIL", 4) == 0)) {
++        rc = SWL_RC_ERROR;
++    }
++    return rc;
++}
++
++/*
++ * @brief Set/Get the radio AirtimeFairness (QCA hostapd ATF offload)
++ *
++ * hostapd creates its ATF engine only when started with atf_offload=1 (radio config key written
++ * by wld_hostapd_cfgFile_setRadioConfig when pRad->airtimeFairnessEnabled is set).
++ * - enable: rewrite the hostapd conf, then restart hostapd to instantiate the ATF engine.
++ * - disable: rewrite the hostapd conf (no ATF key), and switch off the running engine with commitatf 0.
++ */
++int wifiGen_rad_airtimeFairness(T_Radio* pRad, int val, int set) {
++    ASSERT_NOT_NULL(pRad, SWL_RC_INVALID_PARAM, ME, "NULL");
++    if(!(set & SET)) {
++        return pRad->airtimeFairnessEnabled;
++    }
++    bool enable = (val != 0);
++    pRad->airtimeFairnessEnabled = enable;
++    ASSERTI_NOT_EQUALS(wld_secDmn_getCfgParamSupp(pRad->hostapd, "atf_offload"), SWL_TRL_FALSE,
++                       SWL_RC_NOT_IMPLEMENTED, ME, "%s: hostapd has no ATF offload support", pRad->Name);
++
++    wifiGen_hapd_writeConfig(pRad);
++    ASSERTI_TRUE(wifiGen_hapd_isRunning(pRad), SWL_RC_OK, ME, "%s: hostapd not running: applied at next start", pRad->Name);
++
++    if(enable) {
++        /*
++         * A previous "commitatf 0" is kept in the running hostapd (atf_enabled is not re-read from the conf
++         * when the interface is only re-setup): re-arm it first. It is rejected when the running hostapd has no
++         * ATF engine (started without atf_offload): the engine is only created when the hostapd process starts,
++         * so force a real process restart instead of a plain interface restart.
++         */
++        if(s_sendAtfCommit(pRad, true) != SWL_RC_OK) {
++            wifiGen_hapd_restartDaemon(pRad);
++            return SWL_RC_OK;
++        }
++        return wifiGen_rad_restart(pRad, SET);
++    }
++    // Nothing to disable when hostapd has no ATF engine: not an error
++    s_sendAtfCommit(pRad, false);
++    return SWL_RC_OK;
++}
++
+ int wifiGen_rad_refresh(T_Radio* pRad, int set) {
+     ASSERT_NOT_NULL(pRad, SWL_RC_INVALID_PARAM, ME, "NULL");
+     ASSERT_TRUE(set & SET, SWL_RC_INVALID_PARAM, ME, "Set Only");
+diff --git a/src/Plugin/wifiGen_hapd.c b/src/Plugin/wifiGen_hapd.c
+--- a/src/Plugin/wifiGen_hapd.c
++++ b/src/Plugin/wifiGen_hapd.c
+@@ -389,6 +389,7 @@
+     }
+ 
+     wld_secDmn_detectCfgParamsSupp(pRad->hostapd, (const char* []) {"mld_addr"}, 1, NULL);
++    wld_secDmn_detectCfgParamsSupp(pRad->hostapd, (const char* []) {"atf_offload"}, 1, NULL);
+     wld_secDmn_detectCfgParamsSupp(pRad->hostapd, (const char* []) {"mbssid_max", "mbssid_index"}, 2, "mbssid_");
+     wld_secDmn_detectCfgParamsSupp(pRad->hostapd, (const char* []) {"ttlm_enable"}, 1, NULL);
+     swl_trl_e supp = wld_secDmn_getCmdSupp(pRad->hostapd, "RELOAD_BSS");
+diff --git a/src/nl80211/wld_hostapd_cfgFile.c b/src/nl80211/wld_hostapd_cfgFile.c
+--- a/src/nl80211/wld_hostapd_cfgFile.c
++++ b/src/nl80211/wld_hostapd_cfgFile.c
+@@ -314,6 +314,16 @@
+     swl_mapChar_add(radConfigMap, "country_code", pRad->regulatoryDomain);
+     swl_mapChar_add(radConfigMap, "ieee80211d", "1");
+     swl_mapCharFmt_addValInt32(radConfigMap, "ieee80211h", pRad->IEEE80211hSupported && pRad->setRadio80211hEnable);
++    /*
++     * QCA ATF offload: hostapd creates its ATF engine only at startup, when atf_offload=1.
++     * commitatf=1 makes hostapd send ATF enable to the driver (firmware ATF scheduler).
++     */
++    swl_trl_e atfSupp = wld_secDmn_getCfgParamSupp(pRad->hostapd, "atf_offload");
++    SAH_TRACEZ_INFO(ME, "%s: airtimeFairnessEnabled:%d atf_offload supp:%d", pRad->Name, pRad->airtimeFairnessEnabled, atfSupp);
++    if(pRad->airtimeFairnessEnabled && (atfSupp != SWL_TRL_FALSE)) {
++        swl_mapChar_add(radConfigMap, "atf_offload", "1");
++        swl_mapChar_add(radConfigMap, "commitatf", "1");
++    }
+ 
+     swl_bandwidth_e tgtChW = tgtChspec.bandwidth;
+     SAH_TRACEZ_INFO(ME, "%s: operStd:0x%x suppStd:0x%x operChw:%d maxChW:%d tgtChW:%d chan:%d",
+diff --git a/include/wld/wld_accesspoint.h b/include/wld/wld_accesspoint.h
+--- a/include/wld/wld_accesspoint.h
++++ b/include/wld/wld_accesspoint.h
+@@ -203,6 +203,13 @@
+ } wld_banlist_t;
+ void wld_apMacFilter_getBanList(T_AccessPoint* pAP, wld_banlist_t* banlist, bool includePf);
+ void wld_apMacFilter_setAddressList_pwf(void* priv, amxd_object_t* object, amxd_param_t* param, const amxc_var_t* const newValue);
++void wld_ap_atf_sync(T_AccessPoint* pAP);
++void wld_ap_atf_replay(T_AccessPoint* pAP);
++void wld_ap_atf_setSta(T_AccessPoint* pAP, T_AssociatedDevice* pAD, uint32_t percent);
++void wld_ap_atf_staConnected(T_AccessPoint* pAP, T_AssociatedDevice* pAD);
++void wld_ap_atf_delSta(T_AccessPoint* pAP, T_AssociatedDevice* pAD);
++void wld_ap_atf_syncConf_pwf(void* priv, amxd_object_t* object, amxd_param_t* param, const amxc_var_t* const newValue);
++void wld_ap_atf_flush_pwf(void* priv, amxd_object_t* object, amxd_param_t* param, const amxc_var_t* const newValue);
+ swl_rc_ne wld_ap_getLastAssocReq(T_AccessPoint* pAP, const char* macStation, wld_vap_assocTableStruct_t** data);
+ 
+ swl_rc_ne wld_vap_registerExtModData(T_AccessPoint* pAP, uint32_t extModId, void* extModData, wld_extMod_deleteData_dcf deleteHandler);
+diff --git a/odl/wld_accesspoint.odl b/odl/wld_accesspoint.odl
+--- a/odl/wld_accesspoint.odl
++++ b/odl/wld_accesspoint.odl
+@@ -1833,6 +1833,16 @@
+ 			 * @version 6.0
+ 			*/
+ 			%read-only string MACAddress;
++
++			/** Percentage (0..100) of the SSID airtime (WiFi.SSID.{i}.SetATF) this device should not exceed.
++			 *  It overrides the share the device gets from the SSID. 0: no specific rule.
++			 *  The total of the devices of an access point can not exceed 100.
++			 */
++			uint32 SetStaATF{
++				on action validate call wld_ap_validateSetStaATF_pvf;
++				on action validate call check_range { min = 0, max = 100 };
++				default 0;
++			}
+ 			/** Whether an associated device has authenticated (true) or
+ 			 * not (false).
+ 			 * @version 6.0
+diff --git a/odl/wld_ssid.odl b/odl/wld_ssid.odl
+--- a/odl/wld_ssid.odl
++++ b/odl/wld_ssid.odl
+@@ -512,6 +512,34 @@
+ 		htable getSSIDStats();
+ 
+ 		/**
++		 * Airtime fairness (hostapd ATF offload) of this SSID.
++		 * It applies only when the radio AirtimeFairnessEnabled is true.
++		 * When false, the SSID ATF rules are removed, the configured values are kept.
++		 */
++		%persistent bool ATFEnable{
++			default true;
++		}
++
++		/**
++		 * Percentage (0..100) of the radio airtime given to this SSID, shared by its stations
++		 * (AssociatedDevice.{i}.SetStaATF overrides it for a station). 0: no ATF rule for this SSID.
++		 * The total of all the SSIDs of a radio can not exceed 100.
++		 */
++		%persistent uint32 SetATF{
++			on action validate call wld_ssid_validateSetATF_pvf;
++			on action validate call check_range { min = 0, max = 100 };
++			default 0;
++		}
++
++		/**
++		 * Write true to remove the ATF rules of this SSID and reset its SetATF and the
++		 * SetStaATF of its stations to 0. It returns to false once done.
++		 */
++		bool FlushATFTable{
++			default false;
++		}
++
++		/**
+ 		 * Enables or disables the SSID entry.  */
+ 		%persistent bool Enable{
+ 			default false;
+diff --git a/src/ApMgt/wld_ap_atf.c b/src/ApMgt/wld_ap_atf.c
+new file mode 100644
+--- /dev/null
++++ b/src/ApMgt/wld_ap_atf.c
+@@ -0,0 +1,274 @@
++/* Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++ * SPDX-License-Identifier: ISC
++ */
++#define _GNU_SOURCE
++
++/*
++ * TR-181 airtime fairness (SSID.{i}.ATFEnable / SetATF / FlushATFTable, AssociatedDevice.{i}.SetStaATF),
++ * mapped on the hostapd "atf_offload" commands:
++ *   SetATF       => addssid <ssid> <airtime>   (airtime shared by the stations of the ssid)
++ *   SetStaATF    => addsta <mac> <percent of the ssid airtime> <ssid>
++ *   FlushATFTable=> delsta of the ssid stations, then SetATF and SetStaATF reset to 0 (which removes the ssid rule)
++ * The data model is the source of truth: the rules are (re)applied when the ssid is enabled in hostapd.
++ * The hostapd ATF engine itself is enabled by the radio AirtimeFairnessEnabled, which is the master switch.
++ */
++#include <stdarg.h>
++#include <stdio.h>
++#include <string.h>
++#include <debug/sahtrace.h>
++
++#include "wld.h"
++#include "wld_util.h"
++#include "wld_accesspoint.h"
++#include "wld_assocdev.h"
++#include "wld_ssid.h"
++#include "wld_radio.h"
++#include "wld_wpaCtrlInterface.h"
++#include "wld_wpaCtrl_api.h"
++#include "swl/swl_assert.h"
++#include "swl/swl_string.h"
++
++#define ME "apAtf"
++
++static swl_rc_ne s_sendCmd(T_AccessPoint* pAP, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
++
++/**
++ * @brief send an "ATF_OFFLOAD" command to hostapd
++ * The wpa_ctrl API returns OK for any reply: hostapd rejects a command with a "FAIL" reply.
++ *
++ * @param pAP accesspoint context
++ * @param fmt format of the command arguments
++ * @return SWL_RC_OK when hostapd executed the command, otherwise an error code
++ */
++static swl_rc_ne s_sendCmd(T_AccessPoint* pAP, const char* fmt, ...) {
++    ASSERTS_TRUE(wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface), SWL_RC_INVALID_STATE, ME, "%s: wpaCtrl disconnected", pAP->alias);
++    char args[128] = {0};
++    va_list ap;
++    va_start(ap, fmt);
++    vsnprintf(args, sizeof(args), fmt, ap);
++    va_end(ap);
++    char reply[64] = {0};
++    swl_rc_ne rc = wld_wpaCtrl_sendCmdFmtGetResponse(pAP->wpaCtrlInterface, reply, sizeof(reply), "ATF_OFFLOAD %s", args);
++    SAH_TRACEZ_INFO(ME, "%s: ATF_OFFLOAD %s => rc:%d reply:%s", pAP->alias, args, rc, reply);
++    if((rc == SWL_RC_OK) && swl_str_startsWith(reply, "FAIL")) {
++        rc = SWL_RC_ERROR;
++    }
++    return rc;
++}
++
++static uint32_t s_getStaAtf(T_AssociatedDevice* pAD) {
++    return (pAD->object != NULL) ? amxd_object_get_uint32_t(pAD->object, "SetStaATF", NULL) : 0;
++}
++
++static uint32_t s_getAirtime(T_AccessPoint* pAP) {
++    return amxd_object_get_uint32_t(pAP->pSSID->pBus, "SetATF", NULL);
++}
++
++/* ATF applies to the ssid when the radio master switch and the ssid ATFEnable are both set */
++static bool s_isAtfEnabled(T_AccessPoint* pAP) {
++    ASSERTS_NOT_NULL(pAP->pRadio, false, ME, "NULL");
++    ASSERTS_NOT_NULL(pAP->pSSID, false, ME, "NULL");
++    return pAP->pRadio->airtimeFairnessEnabled && amxd_object_get_bool(pAP->pSSID->pBus, "ATFEnable", NULL);
++}
++
++/* hostapd splits the ATF commands on spaces: an ssid with a space or a control character can not be addressed */
++static bool s_isSsidSupported(T_AccessPoint* pAP) {
++    ASSERTS_NOT_NULL(pAP->pSSID, false, ME, "NULL");
++    const char* ssid = pAP->pSSID->SSID;
++    ASSERTS_FALSE(swl_str_isEmpty(ssid), false, ME, "%s: empty ssid", pAP->alias);
++    for(; *ssid != '\0'; ssid++) {
++        if((unsigned char) *ssid <= ' ') {
++            return false;
++        }
++    }
++    return true;
++}
++
++static bool s_hasSsidRule(T_AccessPoint* pAP) {
++    ASSERTS_TRUE(s_isAtfEnabled(pAP) && (s_getAirtime(pAP) > 0), false, ME, "%s: no ATF rule", pAP->alias);
++    ASSERTW_TRUE(s_isSsidSupported(pAP), false, ME, "%s: hostapd ATF does not support the ssid name", pAP->alias);
++    return true;
++}
++
++static swl_rc_ne s_addSta(T_AccessPoint* pAP, T_AssociatedDevice* pAD, uint32_t percent) {
++    return s_sendCmd(pAP, "addsta " MAC_PRINT_FMT " %u %s", MAC_PRINT_ARG(pAD->MACAddress), percent, pAP->pSSID->SSID);
++}
++
++static void s_addRules(T_AccessPoint* pAP) {
++    ASSERTI_EQUALS(s_sendCmd(pAP, "addssid %s %u", pAP->pSSID->SSID, s_getAirtime(pAP)), SWL_RC_OK, , ME, "%s: addssid failed", pAP->alias);
++    for(int i = 0; i < pAP->AssociatedDeviceNumberOfEntries; i++) {
++        T_AssociatedDevice* pAD = pAP->AssociatedDevice[i];
++        uint32_t percent = (pAD != NULL) ? s_getStaAtf(pAD) : 0;
++        if((percent > 0) && pAD->Active) {
++            s_addSta(pAP, pAD, percent);
++        }
++    }
++    s_sendCmd(pAP, "commitatf 1");
++}
++
++static void s_removeStaRules(T_AccessPoint* pAP) {
++    for(int i = 0; i < pAP->AssociatedDeviceNumberOfEntries; i++) {
++        T_AssociatedDevice* pAD = pAP->AssociatedDevice[i];
++        if((pAD != NULL) && (s_getStaAtf(pAD) > 0)) {
++            s_sendCmd(pAP, "delsta " MAC_PRINT_FMT, MAC_PRINT_ARG(pAD->MACAddress));
++        }
++    }
++}
++
++/* the station rules must be removed before the ssid rule: hostapd keeps them pointing to the ssid group */
++static void s_removeRules(T_AccessPoint* pAP) {
++    ASSERTS_TRUE(s_isSsidSupported(pAP), , ME, "%s: no ATF rule for this ssid name", pAP->alias);
++    s_removeStaRules(pAP);
++    s_sendCmd(pAP, "delssid %s", pAP->pSSID->SSID);
++    s_sendCmd(pAP, "commitatf 1");
++}
++
++/**
++ * @brief apply the ssid ATF configuration of the data model to hostapd, removing the rules when none applies
++ * Called when the ssid ATF parameters change.
++ *
++ * @param pAP accesspoint context
++ */
++void wld_ap_atf_sync(T_AccessPoint* pAP) {
++    ASSERTS_NOT_NULL(pAP, , ME, "NULL");
++    ASSERTS_NOT_NULL(pAP->pRadio, , ME, "NULL");
++    ASSERTS_NOT_NULL(pAP->pSSID, , ME, "NULL");
++    ASSERTS_TRUE(pAP->pRadio->airtimeFairnessEnabled, , ME, "%s: radio ATF disabled", pAP->alias);
++    if(s_hasSsidRule(pAP)) {
++        s_addRules(pAP);
++    } else {
++        s_removeRules(pAP);
++    }
++}
++
++/**
++ * @brief re-apply the ssid ATF rules once hostapd enabled the ssid (its rules are then lost)
++ *
++ * @param pAP accesspoint context
++ */
++void wld_ap_atf_replay(T_AccessPoint* pAP) {
++    ASSERTS_NOT_NULL(pAP, , ME, "NULL");
++    ASSERTS_TRUE(s_hasSsidRule(pAP), , ME, "%s: no ATF rule to replay", pAP->alias);
++    s_addRules(pAP);
++}
++
++/**
++ * @brief apply (or remove for 0) the ATF percentage of a station, relative to the ssid airtime
++ *
++ * @param pAP accesspoint context
++ * @param pAD associated device context
++ * @param percent value of SetStaATF
++ */
++void wld_ap_atf_setSta(T_AccessPoint* pAP, T_AssociatedDevice* pAD, uint32_t percent) {
++    ASSERTS_NOT_NULL(pAP, , ME, "NULL");
++    ASSERTS_NOT_NULL(pAD, , ME, "NULL");
++    ASSERTS_TRUE(pAD->Active, , ME, "%s: %s not associated", pAP->alias, pAD->Name);
++    ASSERTI_TRUE(s_hasSsidRule(pAP), , ME, "%s: no ssid ATF rule", pAP->alias);
++    swl_rc_ne rc = (percent > 0) ? s_addSta(pAP, pAD, percent) : s_sendCmd(pAP, "delsta " MAC_PRINT_FMT, MAC_PRINT_ARG(pAD->MACAddress));
++    ASSERTI_EQUALS(rc, SWL_RC_OK, , ME, "%s: %s ATF rule failed", pAP->alias, pAD->Name);
++    s_sendCmd(pAP, "commitatf 1");
++}
++
++/**
++ * @brief re-apply the ATF percentage of a station when it (re)associates
++ *
++ * @param pAP accesspoint context
++ * @param pAD associated device context
++ */
++void wld_ap_atf_staConnected(T_AccessPoint* pAP, T_AssociatedDevice* pAD) {
++    ASSERTS_NOT_NULL(pAP, , ME, "NULL");
++    ASSERTS_NOT_NULL(pAD, , ME, "NULL");
++    uint32_t percent = s_getStaAtf(pAD);
++    ASSERTS_TRUE(percent > 0, , ME, "%s: no ATF rule for %s", pAP->alias, pAD->Name);
++    wld_ap_atf_setSta(pAP, pAD, percent);
++}
++
++/**
++ * @brief remove the ATF rule of a station, which is being destroyed
++ *
++ * @param pAP accesspoint context
++ * @param pAD associated device context
++ */
++void wld_ap_atf_delSta(T_AccessPoint* pAP, T_AssociatedDevice* pAD) {
++    ASSERTS_NOT_NULL(pAP, , ME, "NULL");
++    ASSERTS_NOT_NULL(pAP->pRadio, , ME, "NULL");
++    ASSERTS_NOT_NULL(pAD, , ME, "NULL");
++    ASSERTS_TRUE(pAP->pRadio->airtimeFairnessEnabled && (s_getStaAtf(pAD) > 0), , ME, "%s: no ATF rule for %s", pAP->alias, pAD->Name);
++    s_sendCmd(pAP, "delsta " MAC_PRINT_FMT, MAC_PRINT_ARG(pAD->MACAddress));
++    s_sendCmd(pAP, "commitatf 1");
++}
++
++/* ATFEnable and SetATF changes */
++void wld_ap_atf_syncConf_pwf(void* priv _UNUSED, amxd_object_t* object, amxd_param_t* param _UNUSED, const amxc_var_t* const newValue _UNUSED) {
++    T_SSID* pSSID = wld_ssid_fromObj(object);
++    ASSERTS_NOT_NULL(pSSID, , ME, "NULL");
++    wld_ap_atf_sync(pSSID->AP_HOOK);
++}
++
++/* FlushATFTable: reset the ATF configuration of the ssid; the SetATF=0 handler then removes the ssid rule */
++void wld_ap_atf_flush_pwf(void* priv _UNUSED, amxd_object_t* object, amxd_param_t* param _UNUSED, const amxc_var_t* const newValue) {
++    ASSERTI_TRUE(amxc_var_dyncast(bool, newValue), , ME, "Skip flush, FlushATFTable = 0");
++    T_SSID* pSSID = wld_ssid_fromObj(object);
++    ASSERT_NOT_NULL(pSSID, , ME, "NULL");
++    T_AccessPoint* pAP = pSSID->AP_HOOK;
++    if((pAP != NULL) && (pAP->pRadio != NULL) && pAP->pRadio->airtimeFairnessEnabled) {
++        s_removeStaRules(pAP);
++    }
++    amxd_trans_t trans;
++    ASSERT_TRANSACTION_INIT(object, &trans, , ME, "%s: trans init failure", pSSID->Name);
++    amxd_trans_set_bool(&trans, "FlushATFTable", false);
++    amxd_trans_set_uint32_t(&trans, "SetATF", 0);
++    if(pAP != NULL) {
++        for(int i = 0; i < pAP->AssociatedDeviceNumberOfEntries; i++) {
++            T_AssociatedDevice* pAD = pAP->AssociatedDevice[i];
++            if((pAD != NULL) && (pAD->object != NULL)) {
++                amxd_trans_select_object(&trans, pAD->object);
++                amxd_trans_set_uint32_t(&trans, "SetStaATF", 0);
++            }
++        }
++    }
++    ASSERT_TRANSACTION_LOCAL_DM_END(&trans, , ME, "%s: trans apply failure", pSSID->Name);
++}
++
++/* the ATF airtimes of all the ssids of a radio can not exceed 100% (hostapd addssid limit) */
++amxd_status_t _wld_ssid_validateSetATF_pvf(amxd_object_t* object,
++                                           amxd_param_t* param _UNUSED,
++                                           amxd_action_t reason _UNUSED,
++                                           const amxc_var_t* const args,
++                                           amxc_var_t* const retval _UNUSED,
++                                           void* priv _UNUSED) {
++    ASSERTS_FALSE(amxc_var_is_null(args), amxd_status_invalid_value, ME, "invalid");
++    ASSERTS_EQUALS(amxd_object_get_type(object), amxd_object_instance, amxd_status_ok, ME, "obj is not instance");
++    T_SSID* pSSID = wld_ssid_fromObj(object);
++    ASSERTS_NOT_NULL(pSSID, amxd_status_ok, ME, "NULL");
++    ASSERTS_NOT_NULL(pSSID->RADIO_PARENT, amxd_status_ok, ME, "NULL");
++    uint32_t total = amxc_var_dyncast(uint32_t, args);
++    T_AccessPoint* pOtherAP = NULL;
++    wld_rad_forEachAp(pOtherAP, pSSID->RADIO_PARENT) {
++        if((pOtherAP->pSSID != NULL) && (pOtherAP->pSSID != pSSID)) {
++            total += amxd_object_get_uint32_t(pOtherAP->pSSID->pBus, "SetATF", NULL);
++        }
++    }
++    ASSERT_TRUE(total <= 100, amxd_status_invalid_value, ME, "%s: total SetATF of the radio exceeds 100 (%u)", pSSID->Name, total);
++    return amxd_status_ok;
++}
++
++/* the SetStaATF percentages of the stations of an ssid can not exceed 100% (hostapd addsta limit) */
++amxd_status_t _wld_ap_validateSetStaATF_pvf(amxd_object_t* object,
++                                            amxd_param_t* param _UNUSED,
++                                            amxd_action_t reason _UNUSED,
++                                            const amxc_var_t* const args,
++                                            amxc_var_t* const retval _UNUSED,
++                                            void* priv _UNUSED) {
++    ASSERTS_FALSE(amxc_var_is_null(args), amxd_status_invalid_value, ME, "invalid");
++    ASSERTS_EQUALS(amxd_object_get_type(object), amxd_object_instance, amxd_status_ok, ME, "obj is not instance");
++    uint32_t total = amxc_var_dyncast(uint32_t, args);
++    amxd_object_for_each(instance, it, amxd_object_get_parent(object)) {
++        amxd_object_t* other = amxc_container_of(it, amxd_object_t, it);
++        if(other != object) {
++            total += amxd_object_get_uint32_t(other, "SetStaATF", NULL);
++        }
++    }
++    ASSERT_TRUE(total <= 100, amxd_status_invalid_value, ME, "total SetStaATF of the ssid exceeds 100 (%u)", total);
++    return amxd_status_ok;
++}
+diff --git a/src/Plugin/wifiGen_eventHandlers.c b/src/Plugin/wifiGen_eventHandlers.c
+--- a/src/Plugin/wifiGen_eventHandlers.c
++++ b/src/Plugin/wifiGen_eventHandlers.c
+@@ -815,6 +815,11 @@
+         }
+         CALL_SECDMN_MGR_EXT(pRad->hostapd, fSyncOnRadioUp, ifName, isRadReady);
+         wld_rad_updateState(pRad, isRadReady);
++        // The AP-ENABLED events received before the wpactrl connection are lost: replay the ATF rules
++        T_AccessPoint* pRadAP = NULL;
++        wld_rad_forEachAp(pRadAP, pRad) {
++            wld_ap_atf_replay(pRadAP);
++        }
+         return;
+     }
+     ASSERTS_TRUE(isReady, , ME, "Not ready");
+@@ -1904,6 +1909,7 @@
+     T_AccessPoint* pAP = (T_AccessPoint*) userData;
+     ASSERT_TRUE(debugIsVapPointer(pAP), , ME, "INVALID");
+     wld_vap_updateState(pAP);
++    wld_ap_atf_replay(pAP);
+ }
+ 
+ static void s_apDisabledCb(void* userData, char* ifName) {
+@@ -2041,4 +2047,5 @@
+     if(firstConnection) {
+         wld_ad_add_connection_success(pAP, pAD);
+         /* pAD->object is now created by wld_vap_sync_device inside add_connection_success */
++        wld_ap_atf_staConnected(pAP, pAD);
+         s_syncStaAssocInfo(pAP, pAD);
+diff --git a/src/wld_assocdev.c b/src/wld_assocdev.c
+--- a/src/wld_assocdev.c
++++ b/src/wld_assocdev.c
+@@ -398,6 +398,7 @@
+ bool wld_ad_destroy(T_AccessPoint* pAP, T_AssociatedDevice* pAD) {
+     ASSERTS_NOT_NULL(pAP, false, ME, "NULL");
+     ASSERTS_NOT_NULL(pAD, false, ME, "NULL");
++    wld_ap_atf_delSta(pAP, pAD);
+     if(pAD->object) {
+         amxd_trans_t trans;
+         amxd_object_t* adObjTempl = amxd_object_get(pAP->pBus, "AssociatedDevice");
+@@ -1795,6 +1796,9 @@
+                 continue;
+             }
+             assocDev->devicePriority = newDevicePriority;
++        } else if(swl_str_matches(pname, "SetStaATF")) {
++            wld_ap_atf_setSta(pAP, assocDev, amxc_var_dyncast(uint32_t, newValue));
++            continue;
+         } else {
+             continue;
+         }
+diff --git a/src/wld_ssid.c b/src/wld_ssid.c
+--- a/src/wld_ssid.c
++++ b/src/wld_ssid.c
+@@ -1266,6 +1266,9 @@
+                   SWLA_DM_PARAM_HDLR("SSID", s_setSSID_pwf),
+                   SWLA_DM_PARAM_HDLR("CustomNetDevName", s_setCustomNetDevName_pwf),
+                   SWLA_DM_PARAM_HDLR("MACAddress", s_setMacAddress_pwf),
++                  SWLA_DM_PARAM_HDLR("ATFEnable", wld_ap_atf_syncConf_pwf),
++                  SWLA_DM_PARAM_HDLR("SetATF", wld_ap_atf_syncConf_pwf),
++                  SWLA_DM_PARAM_HDLR("FlushATFTable", wld_ap_atf_flush_pwf),
+                   SWLA_DM_PARAM_HDLR("Enable", s_setEnable_pwf)),
+               .objChangedCb = s_setSSIDConf_ocf);
+ 
