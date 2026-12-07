@@ -25,7 +25,7 @@ Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
 +    SAH_TRACEZ_INFO(ME, "%s: Set multicast_to_unicast = %d", pRad->Name, pRad->multicastTounicast);
 +
 +    /* Set vendor_elements if fixed */
-+    swl_mapCharFmt_addValStr(vapConfigMap, "vendor_elements", "%s", "dd050026861401");
++    //swl_mapCharFmt_addValStr(vapConfigMap, "vendor_elements", "%s", "dd050026861401");
 +
      swl_mapCharFmt_addValInt32(vapConfigMap, "ap_isolate", pAP->clientIsolationEnable);
      swl_mapChar_add(vapConfigMap, "ignore_broadcast_ssid", pAP->SSIDAdvertisementEnabled ? "0" : "2");
