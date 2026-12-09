@@ -1,0 +1,117 @@
+From: Deepak Kumar <deepaku@qti.qualcomm.com>
+Subject: [PATCH] extender: expose non-lan bridges (guest) as IP.Interface
+
+On the extender (CONFIG_PRPL_CPE_OPMODE_EXTENDER=y), the AP default-ODL
+profile (odl/ip-manager_defaults.ap/) only ever creates "loopback",
+"lan" and optionally "failover" IP.Interface instances. Unlike the
+gateway profile (odl/ip-manager_defaults.gw/), it never loops over
+BD.Bridges, so a Guest bridge configured via
+0001-extender-add-guest-bridge-support.patch (odl-generator) can never
+get its own Device.IP.Interface instance on an extender, even though
+ethernet-manager and tr181-bridging already create the matching
+Ethernet.Link/Bridging.Bridge instances for it.
+
+Signed-off-by: Deepak Kumar <deepaku@qti.qualcomm.com>
+---
+--- a/odl/ip-manager_defaults.ap/00_ip_ordered_instances-defaults.odl.uc
++++ b/odl/ip-manager_defaults.ap/00_ip_ordered_instances-defaults.odl.uc
+@@ -9,6 +9,9 @@ remains synchronized with odl/global_ip_interfaces.odl.
+     object IP.Interface {
+         instance add(0, "loopback");
+         instance add(0, "lan");
++{% for (let Bridge in BD.Bridges) : if (lc(Bridge) != "lan") : %}
++        instance add(0, "{{lc(Bridge)}}");
++{% endif; endfor; %}
+ {% if (has_failover): %}
+         instance add(0, "failover");
+ {% endif; %}
+--- /dev/null
++++ b/odl/ip-manager_defaults.ap/40_ip_bridges-defaults.odl.uc
+@@ -0,0 +1,87 @@
++%populate {
++{% let i=0 %}
++{% for (let Bridge in BD.Bridges) : %}
++{% i++ %}
++{% if (lc(Bridge) != "lan") : %}
++    object IP.Interface.{{lc(Bridge)}} {
++        parameter Enable = true;
++        parameter IPv4Enable = true;
++        parameter IPv6Enable = true;
++        parameter ULAEnable = false;
++        parameter UCISectionNameIPv4 = "";
++        parameter UCISectionNameIPv6 = "";
++        parameter MaxMTUSize = 1500;
++        parameter Type = "Normal";
++        parameter Loopback = false;
++        parameter LowerLayers = "Device.Ethernet.Link.{{1 + i}}";
++    }
++
++    object IP.Interface.{{lc(Bridge)}}.IPv4Address {
++        instance add({{lc(Bridge)}}) {
++            parameter Enable = true {
++                userflags %usersetting;
++            }
++{% if ( BD.Bridges[Bridge].IPv4Address ) : %}
++            parameter IPAddress = "{{BD.Bridges[Bridge].IPv4Address}}" {
++{% else; %}
++            parameter IPAddress = "192.168.{{i}}.254" {
++{% endif; %}
++                userflags %usersetting;
++            }
++{% if ( BD.Bridges[Bridge].SubnetMask ) : %}
++            parameter SubnetMask = "{{BD.Bridges[Bridge].SubnetMask}}" {
++{% else; %}
++            parameter SubnetMask = "255.255.255.0" {
++{% endif; %}
++                userflags %usersetting;
++            }
++            parameter AddressingType = "Static";
++            parameter Controller = "mod-ipm-netlink";
++        }
++        instance add("{{lc(Bridge)}}-dhcp") {
++            parameter Enable = true;
++            parameter AddressingType = "DHCP";
++            parameter Controller = "mod-ipm-netlink";
++        }
++        instance add("public-{{lc(Bridge)}}") {
++            parameter Enable = false;
++            parameter AddressingType = "Static";
++            parameter Controller = "mod-ipm-netlink";
++        }
++    }
++
++    object IP.Interface.{{lc(Bridge)}}.IPv6Prefix {
++        instance add ("ULA64") {
++            parameter Enable = false;
++            parameter Origin = "AutoConfigured";
++            parameter Prefix = "";
++            parameter Autonomous = true;
++            parameter ChildPrefixBits = "0:0:0:{{i}}::/64";
++            parameter StaticType = "Inapplicable";
++        }
++
++        instance add ("GUA_RA") {
++            parameter Enable = true;
++            parameter Origin = "RouterAdvertisement";
++            parameter StaticType = "Inapplicable";
++        }
++    }
++
++    object IP.Interface.{{lc(Bridge)}}.IPv6Address {
++        instance add("ULA") {
++            parameter Enable = false;
++            parameter Prefix = "${ip_intf_{{lc(Bridge)}}}IPv6Prefix.1";
++            parameter Origin = "AutoConfigured";
++        }
++
++        instance add("GUA") {
++            parameter Enable = true;
++            parameter IPAddress = "";
++            parameter Prefix = "${ip_intf_{{lc(Bridge)}}}IPv6Prefix.2";
++            parameter Origin = "AutoConfigured";
++            parameter InterfaceID = "::1/128";
++        }
++    }
++{% endif; %}
++{% endfor %}
++}
