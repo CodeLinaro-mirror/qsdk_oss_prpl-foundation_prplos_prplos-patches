@@ -1,0 +1,53 @@
+From 9efeca17d30130dee3e00463f1a4618b8682d091 Mon Sep 17 00:00:00 2001
+From: Atchaya R <ratchaya@qti.qualcomm.com>
+Date: Thu, 10 Dec 2026 10:02:40 +0530
+Subject: [PATCH] pwhm: add support for MaxCoordinatingAP's config for MAPC
+ feature
+
+Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
+---
+ odl/wld_accesspoint.odl | 6 +++---
+ src/wld_accesspoint.c   | 8 ++++++--
+ 2 files changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/odl/wld_accesspoint.odl b/odl/wld_accesspoint.odl
+index 11cee8c..d4c95b6 100644
+--- a/odl/wld_accesspoint.odl
++++ b/odl/wld_accesspoint.odl
+@@ -3532,11 +3532,11 @@ define rrm_t{
+ 
+ 			/**
+ 			 * Maximum number of coordinating APs (max_mapc_co_ap_peer).
+-			 * 0 = use hostapd default (12), nothing is written.
+-			 * Written to hostapd.conf when >0 and applied via SET at runtime.
++			 * Default matches hostapd's compiled-in default (12).
++			 * Written to hostapd.conf when >0 and applied via SET_MAPC_CONFIGS at runtime.
+ 			 */
+ 			%persistent uint32 MaxCoordinatingAPs {
+-				default 0;
++				default 12;
+ 				on action validate call check_range { min = 0, max = 16 };
+ 			}
+ 
+diff --git a/src/wld_accesspoint.c b/src/wld_accesspoint.c
+index cc1d50e..b2a3a56 100644
+--- a/src/wld_accesspoint.c
++++ b/src/wld_accesspoint.c
+@@ -4880,8 +4880,12 @@ static void s_setMAPCConf_ocf(void* priv _UNUSED, amxd_object_t* object,
+        (amxc_var_get_key(newParamValues, "MaxCoordinatingAPs", AMXC_VAR_FLAG_DEFAULT) != NULL)) {
+         uint32_t maxCoAp = amxd_object_get_uint32_t(object, "MaxCoordinatingAPs", NULL);
+         if(maxCoAp > 0) {
+-            wld_wpaCtrl_sendCmdFmtCheckResponse(pAP->wpaCtrlInterface, "OK",
+-                                                "SET max_mapc_co_ap_peer %u", maxCoAp);
++            char reply[64] = {0};
++            swl_rc_ne rc = wld_wpaCtrl_sendCmdFmtGetResponse(pAP->wpaCtrlInterface, reply, sizeof(reply),
++                                                              "SET_MAPC_CONFIGS max_co_ap=%u", maxCoAp);
++            if((rc != SWL_RC_OK) || (strncmp(reply, "OK", 2) != 0)) {
++                SAH_TRACEZ_ERROR(ME, "%s: MAPC max_co_ap apply failed: '%s'", pAP->alias, reply);
++            }
+         }
+     }
+ 
+-- 
+2.34.1
+
