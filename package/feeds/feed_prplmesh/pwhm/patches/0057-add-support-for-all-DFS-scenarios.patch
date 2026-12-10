@@ -1118,10 +1118,10 @@ Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
 +            bool bgCacEnable = amxd_object_get_bool(bgDfsObj, "BgCacEnable", NULL);
 +            bool bwReduceEnable = amxd_object_get_bool(bgDfsObj, "BwReduceEnable", NULL);
 +
-+            if(bgDfsAvailable) {
++            if(bgDfsAvailable && bgCacEnable) {
 +                swl_mapCharFmt_addValInt32(radConfigMap, "enable_background_radar", 1);
-+            }
-+            if(bgCacEnable) {
++                swl_mapCharFmt_addValInt32(radConfigMap, "bgcac_en", 1);}
++            else if(bgCacEnable) {
 +                swl_mapCharFmt_addValInt32(radConfigMap, "bgcac_en", 1);
 +            }
 +            if(bwReduceEnable) {
