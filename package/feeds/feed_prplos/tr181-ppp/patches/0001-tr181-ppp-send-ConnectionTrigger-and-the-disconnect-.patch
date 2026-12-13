@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bahalya <bahalya@qti.qualcomm.com>
+Date: Fri, 4 Dec 2026 23:25:03 +0530
+Subject: [PATCH] tr181-ppp: send ConnectionTrigger and the disconnect times to
+ the daemon
+
+Send the ConnectionTrigger value of a PPP.Interface to mod-ppp-daemon
+in the update-config call. Also pass idle_disconnect_time and
+auto_disconnect_time (0 when disabled). Add ConnectionTrigger,
+IdleDisconnectTime and AutoDisconnectTime to the ppp_interface_changed
+filter, so that a change of any of them is seen by the daemon.
+
+Signed-off-by: bahalya <bahalya@qti.qualcomm.com>
+---
+ odl/tr181-ppp_definition.odl | 3 +++
+ src/ppp_soc_utils.c          | 3 +++
+ 2 files changed, 6 insertions(+)
+
+diff --git a/odl/tr181-ppp_definition.odl b/odl/tr181-ppp_definition.odl
+index cddcb99..36d8ea6 100644
+--- a/odl/tr181-ppp_definition.odl
++++ b/odl/tr181-ppp_definition.odl
+@@ -56,6 +56,9 @@ include "tr181-ppp-interface.odl";
+                  contains("parameters.LCPEchoRetry") ||
+                  contains("parameters.Username") ||
+                  contains("parameters.Password") ||
++                 contains("parameters.ConnectionTrigger") ||
++                 contains("parameters.IdleDisconnectTime") ||
++                 contains("parameters.AutoDisconnectTime") ||
+                  contains("parameters.IPCPEnable") ||
+                  contains("parameters.IPv6CPEnable") ||
+                  contains("parameters.RestartDelay") ||
+diff --git a/src/ppp_soc_utils.c b/src/ppp_soc_utils.c
+index 4c8529e..bc79738 100644
+--- a/src/ppp_soc_utils.c
++++ b/src/ppp_soc_utils.c
+@@ -121,6 +121,9 @@ static void mod_ppp_build_data_struct(ppp_info_t* ppp, amxc_var_t* data) {
+     amxc_var_add_key(cstring_t, data, "ifname", ppp->ll_intf_name);
+     amxc_var_add_key(cstring_t, data, "keepalive", enabled ? amxc_string_get(&str, 0) : "");
+     amxc_var_add_key(cstring_t, data, "keepalive_adaptive", enabled ? "0" : "");
++    amxc_var_add_key(cstring_t, data, "connection_trigger", GET_CHAR(&params, "ConnectionTrigger"));
++    amxc_var_add_key(uint32_t, data, "idle_disconnect_time", enabled ? GET_UINT32(&params, "IdleDisconnectTime") : 0);
++    amxc_var_add_key(uint32_t, data, "auto_disconnect_time", enabled ? GET_UINT32(&params, "AutoDisconnectTime") : 0);
+     amxc_var_add_key(bool, data, "ipv4", ipv4);
+     amxc_var_add_key(bool, data, "ipv6", ipv6);
+ exit:
+-- 
+2.43.0
+
