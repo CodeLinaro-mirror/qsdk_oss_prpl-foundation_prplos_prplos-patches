@@ -1,0 +1,67 @@
+From 01a2eb6824c6d10b88591585b2d921997e598d75 Mon Sep 17 00:00:00 2001
+From: Rajani Nagaraju <rajanaga@qti.qualcomm.com>
+Date: Tue, 15 Dec 2026 15:31:04 +0530
+Subject: [PATCH] pwhm: fix Radio.Channel change ignored due to stale
+ dmChanSyncPending
+
+Internally triggered channel changes (INITIAL, ACS, DFS, ...) are logged
+with dmChanSyncPending=1, meaning pwhm still has to sync the new channel
+to WiFi.Radio.x.Channel, and the resulting dm write must not be handled
+as a user request. The flag is only consumed by s_setChannelSpec() when
+that dm write raises a parameter change event.
+
+When the dm already holds the new channel (e.g. boot channel 1 with
+AcsBootChannel=1), the sync is a no-op, no event is raised and the flag
+stays set forever on the INITIAL entry. wld_chanmgt_fetchDmSyncPending()
+scans the whole change history, so a later user request for that same
+channel (Channel=11 followed by Channel=1) matches the stale entry and is
+dropped with:
+  "ignore changed channel(1) as it is matching a previous pending dm sync
+   ChanChange"
+leaving the radio on channel 11 while the dm shows 1.
+
+Fix it by:
+- not marking a change as pending when the dm already holds the channel
+- clearing older pending entries when a new change is logged, as the dm
+  sync always reflects the latest channel
+
+Signed-off-by: Rajani Nagaraju <rajanaga@qti.qualcomm.com>
+---
+ src/ChannelManagement/wld_chanmgt.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/src/ChannelManagement/wld_chanmgt.c b/src/ChannelManagement/wld_chanmgt.c
+index 1aab9e7..7376980 100644
+--- a/src/ChannelManagement/wld_chanmgt.c
++++ b/src/ChannelManagement/wld_chanmgt.c
+@@ -330,8 +330,27 @@ static wld_rad_chanChange_t* s_logChannelChange(T_Radio* pRad, swl_chanspec_t ol
+      * NOT coming from user's MANUAL settings, nor from PERSISTENT conf at boot
+      */
+     change->dmChanSyncPending = (change->reason == CHAN_REASON_MANUAL || change->reason == CHAN_REASON_PERSISTANCE) ? 0 : 1;
++    /*
++     * The datamodel is synced after logging the change (see s_saveCurrentChanspec).
++     * If it already holds the new channel, the sync is a no-op: no dm change event
++     * will come to consume the pending flag, which would then stay set forever and
++     * wrongly swallow a later user request for the same channel.
++     */
++    if(change->dmChanSyncPending && (pRad->pBus != NULL) &&
++       (amxd_object_get_uint32_t(pRad->pBus, "Channel", NULL) == change->new.channel)) {
++        SAH_TRACEZ_INFO(ME, "%s: dm already holds channel %u: no dm sync pending", pRad->Name, change->new.channel);
++        change->dmChanSyncPending = false;
++    }
+ 
+     amxc_llist_t* changeList = &(pRad->channelChangeList);
++    /* the dm sync always reflects the latest channel: older pending syncs are obsolete */
++    amxc_llist_for_each(it, changeList) {
++        wld_rad_chanChange_t* oldChange = amxc_container_of(it, wld_rad_chanChange_t, it);
++        if(oldChange->dmChanSyncPending) {
++            SAH_TRACEZ_INFO(ME, "%s: drop stale pending dm sync of channel %u", pRad->Name, oldChange->new.channel);
++            oldChange->dmChanSyncPending = false;
++        }
++    }
+     amxc_llist_append(changeList, &change->it);
+ 
+     s_cleanChannelListTillSize(pRad, maxChangelistSize);
+-- 
+2.43.0
+
