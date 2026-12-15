@@ -17,7 +17,7 @@ index 11cee8c..d4c95b6 100644
 @@ -3532,11 +3532,11 @@ define rrm_t{
  
  			/**
- 			 * Maximum number of coordinating APs (max_mapc_co_ap_peer).
+ 			 * Maximum number of coordinating APs (mapc_max_co_ap_peer).
 -			 * 0 = use hostapd default (12), nothing is written.
 -			 * Written to hostapd.conf when >0 and applied via SET at runtime.
 +			 * Default matches hostapd's compiled-in default (12).
