@@ -1,0 +1,114 @@
+From: Ram Chandra Jangir <ram.jangir@example.com>
+Date: Wed, 16 Dec 2026 00:00:00 +0000
+Subject: [PATCH] pwhm: fix ADD bss_config sending the combined multi-BSS
+ radio conf file
+
+hostapd's "ADD bss_config=<phy>.<idx>:<path>" control command only
+accepts a config file describing exactly one BSS: it rejects a file
+enumerating several bss= blocks with "Multiple BSSes specified in
+BSS-config".
+
+wld_rad_hostapd_addConf() already knew this (see its own comment) and
+correctly added missing VAPs individually via their own per-BSS conf
+file (wld_ap_hostapd_addBssConf(), which uses
+wld_wpaCtrlInterface_getCfgFilePath(), eg "/tmp/ap-wlan0.1_hapd.conf")
+whenever only *some* of the radio's enabled VAPs were missing from
+hostapd. But when *all* of them were missing at once - eg several
+guest/IoT VAPs freshly created together via addVapIntf() on a radio
+whose hostapd is already running for another VAP - it fell through to
+a fallback that sent the radio's own combined cfgFile (eg
+"/tmp/wlan0_hapd.conf", which lists every VAP on that radio) as a
+single "ADD bss_config=" command. hostapd rejects that with
+"reply(FAIL): unmatch expect(OK)", and the FSM keeps retrying
+s_doAddLink() for each of the new VAPs indefinitely.
+
+Always add each missing VAP individually via its own scoped
+single-BSS config file; never use the radio's combined multi-BSS
+cfgFile for "ADD bss_config=".
+
+Signed-off-by: Ram Chandra Jangir <ram.jangir@example.com>
+---
+ src/Plugin/wifiGen_fsm.c       | 10 +++++-----
+ src/nl80211/wld_rad_hostapd_api.c | 42 ++++++++++-----------------------------
+ 2 files changed, 16 insertions(+), 36 deletions(-)
+
+--- a/src/Plugin/wifiGen_fsm.c
++++ b/src/Plugin/wifiGen_fsm.c
+@@ -1155,11 +1155,11 @@ static bool s_doAddLink(T_AccessPoint* pAP, T_Radio* pRad) {
+         wld_rad_hostapd_setMiscParams(pRad);
+         wifiGen_hapd_restoreMainIface(pRad);
+
+-        /* Refresh the radio's own combined cfgFile too, not just the per-BSS
+-         * files: wld_rad_hostapd_addConf()'s "all VAPs missing" fallback sends
+-         * this file as-is via "ADD bss_config=", so it must carry the current
+-         * mld_ap/mld_addr for rejoining an already-retained MLD, not whatever
+-         * was last written before the other links came up. */
++        /* Refresh the radio's combined cfgFile, which regenerates the per-BSS
++         * config files too: wld_rad_hostapd_addConf()/wld_ap_hostapd_addBssConf()
++         * send those per-BSS files via "ADD bss_config=", so they must carry the
++         * current mld_ap/mld_addr for rejoining an already-retained MLD, not
++         * whatever was last written before the other links came up. */
+         wld_hostapd_cfgFile_createExt(pRad);
+
+         uint32_t nPendingAddLinkVaps = 0;
+--- a/src/nl80211/wld_rad_hostapd_api.c
++++ b/src/nl80211/wld_rad_hostapd_api.c
+@@ -565,45 +565,25 @@ swl_rc_ne wld_rad_hostapd_addConf(T_Radio* pR) {
+     /* hostapd's "ADD bss_config=" only accepts a config file describing exactly
+      * one BSS: it rejects a file enumerating several bss= blocks with
+      * "Multiple BSSes specified in BSS-config". The radio's cfgFile lists every
+-     * enabled VAP on the radio; if some of them are still loaded in hostapd
+-     * (eg only one VAP of an MBSSID group was actually removed), re-add just
+-     * the missing ones individually via their own scoped single-BSS config
+-     * instead of the combined multi-BSS file. */
+-    uint32_t nEnabledVaps = 0;
+-    uint32_t nMissingVaps = 0;
++     * enabled VAP on the radio, so it must never be used here, even when all
++     * of the radio's VAPs are missing at once (eg several VAPs freshly added
++     * together via addVapIntf): always (re-)add each missing VAP individually
++     * via its own scoped single-BSS config instead. */
++    swl_rc_ne addRc = SWL_RC_OK;
++    bool hasMissingVap = false;
+     T_AccessPoint* pAP = NULL;
+     wld_rad_forEachAp(pAP, pR) {
+-        if(!wld_ap_isEnabledWithRef(pAP)) {
++        if(!wld_ap_isEnabledWithRef(pAP) || s_isApBssLive(pAP)) {
+             continue;
+         }
+-        nEnabledVaps++;
+-        if(!s_isApBssLive(pAP)) {
+-            nMissingVaps++;
++        hasMissingVap = true;
++        swl_rc_ne apRc = wld_ap_hostapd_addBssConf(pAP);
++        if(!swl_rc_isOk(apRc)) {
++            addRc = apRc;
+         }
+     }
+-    if((nEnabledVaps > 1) && (nMissingVaps < nEnabledVaps)) {
+-        swl_rc_ne addRc = SWL_RC_OK;
+-        wld_rad_forEachAp(pAP, pR) {
+-            if(!wld_ap_isEnabledWithRef(pAP) || s_isApBssLive(pAP)) {
+-                continue;
+-            }
+-            swl_rc_ne apRc = wld_ap_hostapd_addBssConf(pAP);
+-            if(!swl_rc_isOk(apRc)) {
+-                addRc = apRc;
+-            }
+-        }
+-        return addRc;
+-    }
+-
+-    swl_rc_ne rc;
+-    uint32_t radioIdx = wld_rad_nl80211_getRadioIdx(pR);
+-    rc = wld_wpaCtrl_sendCmdFmtCheckResponse(pgIface, "OK", "ADD bss_config=%s.%u:%s",
+-                                             pR->wiphyName, radioIdx, pR->hostapd->cfgFile);
+-    //the call may timeout while being applied, but that only happens on success
+-    if(rc == SWL_RC_NOT_AVAILABLE) {
+-        rc = SWL_RC_CONTINUE;
+-    }
+-    return rc;
++    ASSERTI_TRUE(hasMissingVap, addRc, ME, "%s: no missing vap to add", pR->Name);
++    return addRc;
+ }
+
+ /**
