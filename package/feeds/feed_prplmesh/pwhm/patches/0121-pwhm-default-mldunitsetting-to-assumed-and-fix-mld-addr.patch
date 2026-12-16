@@ -1,0 +1,54 @@
+From: Kartheek E <karte@qti.qualcomm.com>
+Subject: [PATCH] pwhm: default MLDUnitSetting to Assumed and fix resulting missing mld_addr
+
+Default MLDUnitSetting to Assumed so WiFi7/8 comes up out of the box
+on MLO-capable radios without requiring an explicit MLDUnit, matching
+the Mainline build. This surfaces a solo mld_ap=1 case with no
+usable MLD link where mld_addr was never written; hostapd requires
+it whenever mld_ap=1 is set, so fix the guard to always resolve it.
+
+Signed-off-by: Kartheek E <karte@qti.qualcomm.com>
+---
+ odl/wld_radio.odl                 | 2 +-
+ src/wld.c                         | 2 +-
+ src/nl80211/wld_hostapd_cfgFile.c | 7 ++++++-
+ 3 files changed, 9 insertions(+), 3 deletions(-)
+
+--- a/odl/wld_radio.odl
++++ b/odl/wld_radio.odl
+@@ -4354,7 +4354,7 @@
+ 			 */
+ 			%persistent string MLDUnitSetting {
+ 				on action validate call check_enum ["Required", "NotRequired", "Assumed"];
+-				default "Required";
++				default "Assumed";
+ 			}
+ 		}
+ 		/**
+--- a/src/wld.c
++++ b/src/wld.c
+@@ -461,7 +461,7 @@
+     pR->bgdfs_config.enable = false;
+     pR->bgdfs_config.channel = 0;
+     pR->autoBwSelectMode = BW_SELECT_MODE_DEFAULT;
+-    pR->mldUnitSetting = RAD_MLDUNIT_SETTING_REQUIRED;
++    pR->mldUnitSetting = RAD_MLDUNIT_SETTING_ASSUMED;
+ 
+     /* Update our RO driver parameters in this T_Radio structure */
+     pR->pFA->mfn_wrad_supports(pR, NULL, 0);
+--- a/src/nl80211/wld_hostapd_cfgFile.c
++++ b/src/nl80211/wld_hostapd_cfgFile.c
+@@ -1600,7 +1600,12 @@
+             }
+             T_SSID* linkIfSSID = wld_ssid_getSsidByIfName(linkIfName);
+             swl_macBin_t* linkIfMac = NULL;
+-            if(wld_mld_isLinkUsable(pSSID->pMldLink) && (linkIfSSID != NULL)) {
++            if(linkIfSSID != NULL) {
++                /* even when no neighbor link is usable yet (e.g. Assumed-solo:
++                 * mld_ap=1 set without a real multi-link group), hostapd still
++                 * requires mld_addr whenever mld_ap=1 is set; linkIfSSID falls
++                 * back to the AP's own SSID in that case, so this still yields
++                 * a valid, self-referential mld_addr */
+                 linkIfMac = (swl_macBin_t*) linkIfSSID->MACAddress;
+             }
+ 

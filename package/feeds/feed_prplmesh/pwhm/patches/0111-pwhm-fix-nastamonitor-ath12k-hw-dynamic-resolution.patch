@@ -82,14 +82,17 @@ Signed-off-by: Kartheek E <karte@qti.qualcomm.com>
 @@ -1510,16 +1518,16 @@
          fclose(f);
  
-         if(parsed >= 2) {
+-        if(parsed >= 2) {
 -            pMD->SignalStrength = -rssi;
-+            pMD->SignalStrength = rssi;
++        if(parsed >= 3) {
++            pMD->SignalStrength = avgRssi;
              pMD->TimeStamp = swl_timespec_getMonoVal().tv_sec;
              char macStr[18];
              snprintf(macStr, sizeof(macStr), MAC_PRINT_FMT, MAC_PRINT_ARG(pMD->MACAddress));
-             SAH_TRACEZ_INFO(ME, "%s: %s rssi=%d SignalStrength=%d",
-                             pRad->Name, macStr, rssi, pMD->SignalStrength);
+-            SAH_TRACEZ_INFO(ME, "%s: %s rssi=%d SignalStrength=%d",
+-                            pRad->Name, macStr, rssi, pMD->SignalStrength);
++            SAH_TRACEZ_INFO(ME, "%s: %s rssi=%d avgRssi=%d SignalStrength=%d",
++                            pRad->Name, macStr, rssi, avgRssi, pMD->SignalStrength);
          } else {
              char macStr[18];
              snprintf(macStr, sizeof(macStr), MAC_PRINT_FMT, MAC_PRINT_ARG(pMD->MACAddress));

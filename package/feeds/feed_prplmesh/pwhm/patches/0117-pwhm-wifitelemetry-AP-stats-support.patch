@@ -1,0 +1,893 @@
+From: Kartheek E <karte@qti.qualcomm.com>
+Date: Mon, 7 Dec 2026 00:00:00 +0530
+Subject: [PATCH] pwhm: add WiFi telemetry support for AP stats
+
+Radio/SSID Stats were always derived from RTM_GETLINK Linux interface
+counters, which don't carry WiFi-specific breakdowns (unicast/
+multicast/broadcast packet classes, driver-level TX/RX failures) and
+are unconditionally queried on every stats read regardless of whether
+a caller actually needs them.
+
+Add a %persistent Enable flag (default false) to the Radio and SSID
+Stats objects to gate stats collection, and wire in the QCA NL80211
+vendor telemetry command (QCA_NL80211_VENDOR_SUBCMD_WLAN_TELEMETRY_WDEV_VAL)
+in wld_linuxIfStats.c to fetch per-packet TX/RX stats asynchronously
+from the driver. Replies are matched by request ID, cached per
+interface, and used to override the RTM_GETLINK-derived values in
+s_getRtmNewLinkInterfaceStats() when available; RTM_GETLINK values
+remain the fallback while a request is in flight or on failure.
+wifiGen_vap_updateApStats() is updated to also refresh VAP stats via
+wld_linuxIfStats_getVapStats() on the link-stats path, and SSID stats
+refresh is now rate-limited to once every SSID_STATS_MIN_CACHE_INTERVAL_S
+seconds to avoid redundant driver queries.
+
+Signed-off-by: Kartheek E <karte@qti.qualcomm.com>
+---
+diff --git a/odl/wld_radio.odl b/odl/wld_radio.odl
+index 6a71a0f4719c64daf52f4cb176a7dbf04ed38d1e..150dae4e8b03a4eeb316a9d6f43b3219599e609f 100644
+--- a/odl/wld_radio.odl
++++ b/odl/wld_radio.odl
+@@ -2258,6 +2258,12 @@ define probelist_t{
+ 		%read-only object Stats{
+ 			on action read call wld_radio_getStats_orf;
+ 
++			/** Enables Netlink-based stats collection. When false (default),
++			 *  no Netlink commands are issued and cached values are returned. */
++			%persistent bool Enable {
++				default false;
++			}
++
+ 			/** The total number of bytes transmitted out of the
+ 			 *  interface, including framing characters. */
+ 			%volatile %read-only uint64 BytesSent;
+diff --git a/odl/wld_ssid.odl b/odl/wld_ssid.odl
+--- a/odl/wld_ssid.odl
++++ b/odl/wld_ssid.odl
+@@ -343,6 +343,12 @@
+-		%read-only object Stats{
++		%persistent %read-only object Stats{
+ 			on action read call wld_ssid_getStats_orf;
+ 
++			/** Enables Netlink-based stats collection. When false (default),
++			 *  no Netlink commands are issued and cached values are returned. */
++			%persistent bool Enable {
++				default false;
++			}
++
+ 			/** The total number of bytes transmitted out of the
+ 			 *  interface, including framing characters. */
+ 			%volatile %read-only uint64 BytesSent;
+diff --git a/src/Plugin/wifiGen_vap.c b/src/Plugin/wifiGen_vap.c
+index 386ca83a7a66b7392a1f57623aa565e07700a409..3fd17afa87c548324e2fcad0b1b5652b34ba1c5b 100644
+--- a/src/Plugin/wifiGen_vap.c
++++ b/src/Plugin/wifiGen_vap.c
+@@ -804,6 +804,8 @@ int wifiGen_vap_updateApStats(T_AccessPoint* pAP) {
+         if((rc = s_updateApStaStats(pAP, SWL_TRL_UNKNOWN)) < SWL_RC_OK) {
+             SAH_TRACEZ_ERROR(ME, "%s: fail to get link stats", pAP->name);
+         }
++        ASSERT_TRUE(wld_linuxIfStats_getVapStats(pAP, &pSSID->stats), SWL_RC_ERROR,
++                    ME, "Fail to get stats for AP %s", pAP->alias);
+         return rc;
+     }
+     ASSERTS_TRUE(pAP->index > 0, SWL_RC_OK, ME, "%s: no stats to update as iface is not found", pAP->alias);
+diff --git a/src/Utils/wld_linuxIfStats.c b/src/Utils/wld_linuxIfStats.c
+index cbf0205fe48ca8b8215b837c5c597c18e216d31d..f584c06a8d686465b0225e214c41c37d1c3252e2 100644
+--- a/src/Utils/wld_linuxIfStats.c
++++ b/src/Utils/wld_linuxIfStats.c
+@@ -79,6 +79,22 @@
+ #include "wld_radio.h"
+ #include "wld_util.h"
+ 
++/*
++ * WiFi Telemetry via NL80211 vendor command.
++ */
++#include <netlink/netlink.h>
++#include <linux/nl80211.h>
++#include <netlink/attr.h>
++#include <netlink/msg.h>
++#include <net/if.h>
++#include <unistd.h>
++#include <time.h>
++
++/* pwhm nl80211 framework */
++#include "wld_nl80211_api.h"
++#include "wld_nl80211_attr.h"
++#include "wld_nl80211_events.h"
++
+ #define ME "linuxIfStats"
+ 
+ 
+@@ -88,6 +104,91 @@
+ 
+ #define IFLIST_REPLY_BUFFER 8192
+ 
++/* QCA vendor ID */
++#define QCA_NL80211_VENDOR_ID               0x001374
++
++/* QCA vendor subcmd for WDEV telemetry (VAP/STA level) */
++#define QCA_NL80211_VENDOR_SUBCMD_WLAN_TELEMETRY_WDEV_VAL  263
++
++/*
++ * The driver sends the telemetry event with the SAME subcmd value as the
++ * command (263).
++ */
++#define QCA_NL80211_VENDOR_SUBCMD_WLAN_WDEV_TELEMETRY_EVENT_VAL  \
++    QCA_NL80211_VENDOR_SUBCMD_WLAN_TELEMETRY_WDEV_VAL   /* = 263 */
++
++/* Stats object: VAP = 1 */
++#define TELEMETRY_STATS_OBJ_VAP             1
++
++/* QCA_VENDOR_ATTR_WLAN_TELEMETRY_* (request attributes) */
++#define TELE_ATTR_OBJECT                    1   /* QCA_VENDOR_ATTR_WLAN_TELEMETRY_OBJECT    (u8)  */
++#define TELE_ATTR_FEATURE                   2   /* QCA_VENDOR_ATTR_WLAN_TELEMETRY_FEATURE   (nested flags) */
++#define TELE_ATTR_REQUEST_ID                4   /* QCA_VENDOR_ATTR_WLAN_TELEMETRY_REQUEST_ID (u64) */
++
++/* Feature flag attributes */
++#define TELE_FEAT_TX                        1   /* QCA_VENDOR_ATTR_WLAN_FEAT_TX (flag) */
++#define TELE_FEAT_RX                        2   /* QCA_VENDOR_ATTR_WLAN_FEAT_RX (flag) */
++
++/* Reply event attributes */
++#define TELE_EVT_ATTR_OBJECT                1
++#define TELE_EVT_ATTR_LINK_ID               2
++#define TELE_EVT_ATTR_REQUEST_ID            3
++#define TELE_EVT_ATTR_TX_STATS              4
++#define TELE_EVT_ATTR_RX_STATS              5
++#define TELE_EVT_ATTR_MAX                   8
++
++/* TX stats event nested attributes */
++#define TELE_TX_STATS_PER_PKT               2
++#define TELE_TX_STATS_DBG                   6
++#define TELE_TX_STATS_MAX                   6
++
++/* RX stats event nested attributes */
++#define TELE_RX_STATS_DBG                   11
++#define TELE_RXDMA_ERR_EVENT                1
++#define TELE_REO_ERR_EVENT                  2
++#define TELE_RX_STATS_MAX                   11
++#define TELE_RXDMA_ERR_MAX                  21
++#define TELE_REO_ERR_MAX                    15
++
++/* TCL/REO ring attributes */
++#define TELE_TCL_RING_MAX                   5
++#define TELE_REO_RING_MAX                   5
++
++/* Per-packet TX stats attributes (enum qca_vendor_wlan_telemetry_stats_tx) */
++#define TELE_TX_PKT_FAILED                  3   /* QCA_VENDOR_ATTR_PER_PKT_STATS_TX_FAILED          (u32)    */
++#define TELE_TX_PKT_MCAST                   14  /* QCA_VENDOR_ATTR_PER_PKT_STATS_TX_PKTINFO_MCAST   (nested) */
++#define TELE_TX_PKT_UCAST                   15  /* QCA_VENDOR_ATTR_PER_PKT_STATS_TX_PKTINFO_UCAST   (nested) */
++#define TELE_TX_PKT_BCAST                   16  /* QCA_VENDOR_ATTR_PER_PKT_STATS_TX_PKTINFO_BCAST   (nested) */
++#define TELE_TCL_RING_0                     1   /* QCA_VENDOR_ATTR_WLAN_TELEMETRY_TCL_RING_0 */
++#define TELE_TX_PKT_DROP1                   22  /* QCA_VENDOR_ATTR_PER_PKT_STATS_TX_DROP1_PKTS */
++#define TELE_TX_PKT_DROP2                   23  /* QCA_VENDOR_ATTR_PER_PKT_STATS_TX_DROP2_PKTS */
++#define TELE_TX_PKT_MAX                     23
++
++/* Per-packet RX stats attributes (enum qca_vendor_wlan_telemetry_per_pkt_stats_rx_attr) */
++#define TELE_RX_PKT_MCAST                   4   /* QCA_VENDOR_ATTR_PER_PKT_STATS_RX_PKTINFO_MCAST   (nested) */
++#define TELE_RX_PKT_UCAST                   5   /* QCA_VENDOR_ATTR_PER_PKT_STATS_RX_PKTINFO_UCAST   (nested) */
++#define TELE_RX_PKT_MAX                     10
++
++/* Packet info attributes */
++#define TELE_PKTINFO_PKTS                   1   /* QCA_VENDOR_WLAN_TELEMETRY_ATTR_PKTINFO_PKTS  (u32) */
++#define TELE_PKTINFO_BYTES                  2   /* QCA_VENDOR_WLAN_TELEMETRY_ATTR_PKTINFO_BYTES (u64) */
++#define TELE_PKTINFO_MAX                    2
++
++/*
++ * Request ID: simple monotonic counter.
++ * Used to match the async vendor event reply to the specific request.
++ */
++#define TELE_REQ_ID_MASK                    0xFFFFFFFF
++
++/*
++ * Telemetry replies are multicast events and are delivered by the pwhm
++ * event loop. Keep the request/reply state alive after the statistics
++ * function returns; a stack-local request context cannot be used here.
++ */
++#define TELE_CACHE_MAX_ENTRIES              32
++#define TELE_CACHE_REFRESH_SEC              1
++#define TELE_EVENT_TIMEOUT_SEC              5
++
+ 
+ /**
+  * PRIVATE STURCTURS
+@@ -99,6 +200,544 @@ typedef struct {
+     struct rtgenmsg gen; // General form of address family dependent message
+ } nl_req_t;
+ 
++/**
++ * @brief Holds the WiFi telemetry packet stats parsed from the vendor event.
++ *
++ * All packet/byte counts are summed across all hardware rings.
++ */
++typedef struct {
++    /* RX stats */
++    uint32_t rxFailed;          /**< QCA_VENDOR_ATTR_PER_PKT_STATS_RX_FAILED            */
++    uint32_t mcastRxPackets;    /**< QCA_VENDOR_ATTR_PER_PKT_STATS_RX_PKTINFO_MCAST pkts */
++    uint64_t mcastRxBytes;      /**< QCA_VENDOR_ATTR_PER_PKT_STATS_RX_PKTINFO_MCAST bytes */
++    uint32_t ucastRxPackets;    /**< QCA_VENDOR_ATTR_PER_PKT_STATS_RX_PKTINFO_UCAST pkts */
++    uint64_t ucastRxBytes;      /**< QCA_VENDOR_ATTR_PER_PKT_STATS_RX_PKTINFO_UCAST bytes */
++    uint32_t bcastRxPackets;    /**< QCA_VENDOR_ATTR_PER_PKT_STATS_RX_PKTINFO_BCAST pkts */
++    uint64_t bcastRxBytes;      /**< QCA_VENDOR_ATTR_PER_PKT_STATS_RX_PKTINFO_BCAST bytes */
++    /* TX stats */
++    uint32_t txFailed;          /**< QCA_VENDOR_ATTR_PER_PKT_STATS_TX_FAILED            */
++    uint32_t txDropped;         /**< TX DROP1_PKTS + DROP2_PKTS */
++    uint32_t mcastTxPackets;    /**< QCA_VENDOR_ATTR_PER_PKT_STATS_TX_PKTINFO_MCAST pkts */
++    uint64_t mcastTxBytes;      /**< QCA_VENDOR_ATTR_PER_PKT_STATS_TX_PKTINFO_MCAST bytes */
++    uint32_t ucastTxPackets;    /**< QCA_VENDOR_ATTR_PER_PKT_STATS_TX_PKTINFO_UCAST pkts */
++    uint64_t ucastTxBytes;      /**< QCA_VENDOR_ATTR_PER_PKT_STATS_TX_PKTINFO_UCAST bytes */
++    uint32_t bcastTxPackets;    /**< QCA_VENDOR_ATTR_PER_PKT_STATS_TX_PKTINFO_BCAST pkts */
++    uint64_t bcastTxBytes;      /**< QCA_VENDOR_ATTR_PER_PKT_STATS_TX_PKTINFO_BCAST bytes */
++    /* Control */
++    bool     received;          /**< Set to true when a matching vendor event is received */
++    uint64_t requestId;         /**< Request ID echoed by driver; used to match the reply */
++} s_wifiTelemetryPktStats_t;
++
++typedef struct {
++    bool used;
++    uint32_t ifIndex;
++    time_t lastRequest;
++    time_t lastReply;
++    bool pending;
++    bool commandPending;
++    s_wifiTelemetryPktStats_t stats;
++    s_wifiTelemetryPktStats_t pendingStats;
++} s_wifiTelemetryCacheEntry_t;
++
++typedef struct {
++    wld_nl80211_state_t* state;
++    wld_nl80211_listener_t* listener;
++    s_wifiTelemetryCacheEntry_t entries[TELE_CACHE_MAX_ENTRIES];
++} s_wifiTelemetryCtx_t;
++
++static s_wifiTelemetryCtx_t g_telemetryCtx;
++
++
++/**
++ * PRIVATE FUNCTIONS - WiFi Telemetry stat parsers
++ */
++
++/**
++ * @brief Parse a nested pkt_info attribute and accumulate packets/bytes.
++ */
++static void s_teleParsePktInfo(struct nlattr* tb, uint32_t* packets, uint64_t* bytes) {
++    struct nlattr* pktAttr[TELE_PKTINFO_MAX + 1];
++    memset(pktAttr, 0, sizeof(pktAttr));
++
++    if(nla_parse_nested(pktAttr, TELE_PKTINFO_MAX, tb, NULL) != 0) {
++        SAH_TRACEZ_WARNING(ME, "WiFi telemetry: failed to parse pkt_info nested attr");
++        return;
++    }
++
++    if(pktAttr[TELE_PKTINFO_PKTS])
++        *packets += nla_get_u32(pktAttr[TELE_PKTINFO_PKTS]);
++
++    if(pktAttr[TELE_PKTINFO_BYTES])
++        *bytes += nla_get_u64(pktAttr[TELE_PKTINFO_BYTES]);
++}
++
++/**
++ * @brief Parse TX stats nested attribute from the vendor event.
++ *
++ * Iterates over all TCL rings and accumulates TX_FAILED, TX_MCAST, TX_UCAST, TX_BCAST.
++ */
++static uint32_t s_teleSumRxErrorAttrs(struct nlattr* tb, uint32_t maxAttr,
++                                             const char* statsName) {
++    struct nlattr* errorAttr[TELE_RXDMA_ERR_MAX + 1];
++    uint32_t total = 0;
++    uint32_t i = 0;
++
++    memset(errorAttr, 0, sizeof(errorAttr));
++    if(!tb || (maxAttr > TELE_RXDMA_ERR_MAX) ||
++       (nla_parse_nested(errorAttr, maxAttr, tb, NULL) != 0)) {
++        SAH_TRACEZ_WARNING(ME, "WiFi telemetry: failed to parse %s error counters",
++                           statsName);
++        return 0;
++    }
++
++    for(i = 1; i <= maxAttr; i++) {
++        if(errorAttr[i])
++            total += nla_get_u32(errorAttr[i]);
++    }
++
++    return total;
++}
++static void s_teleParseTxStats(struct nlattr* txStatsTb, s_wifiTelemetryPktStats_t* pStats) {
++    struct nlattr* txStats[TELE_TX_STATS_MAX + 1];
++
++    memset(txStats, 0, sizeof(txStats));
++    if(nla_parse_nested(txStats, TELE_TX_STATS_MAX, txStatsTb, NULL) != 0) {
++        SAH_TRACEZ_WARNING(ME, "WiFi telemetry: failed to parse TX stats nested attr");
++        return;
++    }
++
++    /*
++     * VAP packet classes are under TX_DBG_STATS_EVENT (attr 6), not the
++     * per-packet/TCL-ring event.
++     */
++    if(txStats[TELE_TX_STATS_DBG]) {
++        struct nlattr* txDbg[TELE_TX_PKT_MAX + 1];
++        memset(txDbg, 0, sizeof(txDbg));
++
++        if(nla_parse_nested(txDbg, TELE_TX_PKT_MAX,
++                            txStats[TELE_TX_STATS_DBG], NULL) != 0) {
++            SAH_TRACEZ_WARNING(ME, "WiFi telemetry: failed to parse TX debug stats");
++        } else {
++            if(txDbg[TELE_TX_PKT_MCAST])
++                s_teleParsePktInfo(txDbg[TELE_TX_PKT_MCAST],
++                                   &pStats->mcastTxPackets, &pStats->mcastTxBytes);
++            if(txDbg[TELE_TX_PKT_UCAST])
++                s_teleParsePktInfo(txDbg[TELE_TX_PKT_UCAST],
++                                   &pStats->ucastTxPackets, &pStats->ucastTxBytes);
++            if(txDbg[TELE_TX_PKT_BCAST])
++                s_teleParsePktInfo(txDbg[TELE_TX_PKT_BCAST],
++                                   &pStats->bcastTxPackets, &pStats->bcastTxBytes);
++        }
++    }
++
++    if(txStats[TELE_TX_STATS_PER_PKT]) {
++        struct nlattr* txPkt[TELE_TX_PKT_MAX + 1];
++        memset(txPkt, 0, sizeof(txPkt));
++
++        if(nla_parse_nested(txPkt, TELE_TX_PKT_MAX,
++                            txStats[TELE_TX_STATS_PER_PKT], NULL) != 0) {
++            SAH_TRACEZ_WARNING(ME, "WiFi telemetry: failed to parse TX per-packet stats");
++            return;
++        }
++
++        uint32_t ring = 0;
++        for(ring = 0; ring < TELE_TCL_RING_MAX; ring++) {
++            struct nlattr* ringStats[TELE_TX_PKT_MAX + 1];
++            memset(ringStats, 0, sizeof(ringStats));
++
++            if(!txPkt[ring + 1])
++                continue;
++
++            if(nla_parse_nested(ringStats, TELE_TX_PKT_MAX,
++                                txPkt[ring + 1], NULL) != 0) {
++                SAH_TRACEZ_WARNING(ME,
++                    "WiFi telemetry: failed to parse TCL ring %u stats",
++                    ring + 1);
++                continue;
++            }
++
++            if(ringStats[TELE_TX_PKT_FAILED])
++                pStats->txFailed += nla_get_u32(ringStats[TELE_TX_PKT_FAILED]);
++
++            /*
++             * DiscardPacketsSent = DROP1_PKTS + DROP2_PKTS under TCL_RING_0.
++             */
++            if((ring + 1) == TELE_TCL_RING_0) {
++                if(ringStats[TELE_TX_PKT_DROP1])
++                    pStats->txDropped += nla_get_u32(ringStats[TELE_TX_PKT_DROP1]);
++                if(ringStats[TELE_TX_PKT_DROP2])
++                    pStats->txDropped += nla_get_u32(ringStats[TELE_TX_PKT_DROP2]);
++            }
++        }
++    }
++}
++
++/**
++ * @brief Parse RX stats nested attribute from the vendor event.
++ *
++ * Iterates over all REO rings and accumulates RX_FAILED, RX_MCAST, RX_UCAST, RX_BCAST.
++ */
++static void s_teleParseRxStats(struct nlattr* rxStatsTb, s_wifiTelemetryPktStats_t* pStats) {
++    struct nlattr* rxStats[TELE_RX_STATS_MAX + 1];
++
++    memset(rxStats, 0, sizeof(rxStats));
++    if(nla_parse_nested(rxStats, TELE_RX_STATS_MAX, rxStatsTb, NULL) != 0) {
++        SAH_TRACEZ_WARNING(ME, "WiFi telemetry: failed to parse RX stats nested attr");
++        return;
++    }
++
++    /*
++     * VAP packet classes are under RX_DBG_STATS_EVENT (attr 11).
++     */
++    if(rxStats[TELE_RX_STATS_DBG]) {
++        struct nlattr* rxDbg[TELE_RX_PKT_MAX + 1];
++        memset(rxDbg, 0, sizeof(rxDbg));
++
++        if(nla_parse_nested(rxDbg, TELE_RX_PKT_MAX,
++                            rxStats[TELE_RX_STATS_DBG], NULL) != 0) {
++            SAH_TRACEZ_WARNING(ME, "WiFi telemetry: failed to parse RX debug stats");
++        } else {
++            if(rxDbg[TELE_RX_PKT_MCAST])
++                s_teleParsePktInfo(rxDbg[TELE_RX_PKT_MCAST],
++                                   &pStats->mcastRxPackets, &pStats->mcastRxBytes);
++            if(rxDbg[TELE_RX_PKT_UCAST])
++                s_teleParsePktInfo(rxDbg[TELE_RX_PKT_UCAST],
++                                   &pStats->ucastRxPackets, &pStats->ucastRxBytes);
++        }
++    }
++
++    /*
++     * The host maps both ErrorsReceived and DiscardPacketsReceived to the
++     * sum of all RXDMA and REO error counters.
++     */
++    if(rxStats[TELE_RXDMA_ERR_EVENT])
++        pStats->rxFailed += s_teleSumRxErrorAttrs(
++            rxStats[TELE_RXDMA_ERR_EVENT], TELE_RXDMA_ERR_MAX, "RXDMA");
++    if(rxStats[TELE_REO_ERR_EVENT])
++        pStats->rxFailed += s_teleSumRxErrorAttrs(
++            rxStats[TELE_REO_ERR_EVENT], TELE_REO_ERR_MAX, "REO");
++}
++
++
++/**
++ * PRIVATE FUNCTIONS - pwhm nl80211 callbacks
++ */
++
++/**
++ * @brief Vendor event callback registered via wld_nl80211_addVendorEvtListener().
++ *
++ * @param pRef   Unused (NULL).
++ * @param pData  Pointer to s_wifiTelemetryPktStats_t (passed as pData to addEvtListener).
++ * @param nlh    Netlink message header of the vendor event.
++ * @param tb     Pre-parsed NL80211_ATTR_* attribute table.
++ */
++static void s_teleVendorEvtCb(void* pRef, void* pData,
++                               struct nlmsghdr* nlh, struct nlattr* tb[]) {
++    (void)pRef;
++    s_wifiTelemetryCtx_t* pCtx = (s_wifiTelemetryCtx_t*)pData;
++    s_wifiTelemetryCacheEntry_t* pEntry = NULL;
++    s_wifiTelemetryPktStats_t* pStats = NULL;
++
++    if(!pCtx || !nlh || !tb)
++        return;
++
++    /* Filter: QCA vendor ID */
++    if(!tb[NL80211_ATTR_VENDOR_ID] || !tb[NL80211_ATTR_VENDOR_SUBCMD])
++        return;
++    if(nla_get_u32(tb[NL80211_ATTR_VENDOR_ID]) != QCA_NL80211_VENDOR_ID)
++        return;
++
++    /* Filter: WDEV telemetry event subcmd (= 263, same as command subcmd) */
++    if(nla_get_u32(tb[NL80211_ATTR_VENDOR_SUBCMD]) !=
++       QCA_NL80211_VENDOR_SUBCMD_WLAN_WDEV_TELEMETRY_EVENT_VAL)
++        return;
++
++    void* vendorData = NULL;
++    size_t vendorDataLen = 0;
++    swl_rc_ne rc = wld_nl80211_getVendorDataFromVendorMsg(SWL_RC_OK, nlh,
++                                                          &vendorData, &vendorDataLen);
++    if((rc < SWL_RC_OK) || (vendorData == NULL)) {
++        SAH_TRACEZ_WARNING(ME, "WiFi telemetry: failed to extract vendor data from event");
++        return;
++    }
++
++    struct nlattr* evtTb[TELE_EVT_ATTR_MAX + 1];
++    memset(evtTb, 0, sizeof(evtTb));
++    if(nla_parse(evtTb, TELE_EVT_ATTR_MAX,
++                 (struct nlattr*)vendorData, (int)vendorDataLen, NULL) != 0) {
++        SAH_TRACEZ_WARNING(ME, "WiFi telemetry: failed to parse event vendor data");
++        return;
++    }
++
++    if(!evtTb[TELE_EVT_ATTR_REQUEST_ID]) {
++        SAH_TRACEZ_WARNING(ME, "WiFi telemetry: vendor event has no request ID");
++        return;
++    }
++
++    uint64_t respId = nla_get_u64(evtTb[TELE_EVT_ATTR_REQUEST_ID]);
++    for(uint32_t i = 0; i < TELE_CACHE_MAX_ENTRIES; i++) {
++        if(pCtx->entries[i].used && pCtx->entries[i].pending &&
++           (pCtx->entries[i].pendingStats.requestId == respId)) {
++            pEntry = &pCtx->entries[i];
++            break;
++        }
++    }
++
++    if(!pEntry) {
++        SAH_TRACEZ_WARNING(ME,
++            "WiFi telemetry: no pending request for vendor event reqId=0x%llx",
++            (unsigned long long)respId);
++        return;
++    }
++
++    pStats = &pEntry->pendingStats;
++    if(evtTb[TELE_EVT_ATTR_TX_STATS])
++        s_teleParseTxStats(evtTb[TELE_EVT_ATTR_TX_STATS], pStats);
++    if(evtTb[TELE_EVT_ATTR_RX_STATS])
++        s_teleParseRxStats(evtTb[TELE_EVT_ATTR_RX_STATS], pStats);
++
++    pStats->received = true;
++    pEntry->stats = *pStats;
++    pEntry->lastReply = time(NULL);
++    pEntry->pending = false;
++
++    SAH_TRACEZ_INFO(ME,
++        "WiFi telemetry: vendor event parsed successfully (reqId=0x%llx)",
++        (unsigned long long)pStats->requestId);
++    SAH_TRACEZ_INFO(ME,
++        "  RX: failed=%u  mcast=%u/%llu  ucast=%u/%llu  bcast=%u/%llu",
++        pStats->rxFailed,
++        pStats->mcastRxPackets, (unsigned long long)pStats->mcastRxBytes,
++        pStats->ucastRxPackets, (unsigned long long)pStats->ucastRxBytes,
++        pStats->bcastRxPackets, (unsigned long long)pStats->bcastRxBytes);
++    SAH_TRACEZ_INFO(ME,
++        "  TX: failed=%u  mcast=%u/%llu  ucast=%u/%llu  bcast=%u/%llu",
++        pStats->txFailed,
++        pStats->mcastTxPackets, (unsigned long long)pStats->mcastTxBytes,
++        pStats->ucastTxPackets, (unsigned long long)pStats->ucastTxBytes,
++        pStats->bcastTxPackets, (unsigned long long)pStats->bcastTxBytes);
++}
++
++
++static swl_rc_ne s_teleAsyncAckHandler(swl_rc_ne rc, struct nlmsghdr* nlh, void* priv) {
++    s_wifiTelemetryCacheEntry_t* pEntry = (s_wifiTelemetryCacheEntry_t*)priv;
++
++    if(!pEntry)
++        return SWL_RC_ERROR;
++
++    if(nlh == NULL) {
++        pEntry->commandPending = false;
++        pEntry->pending = false;
++        SAH_TRACEZ_WARNING(ME,
++            "WiFi telemetry: asynchronous request expired without a vendor event");
++        return SWL_RC_ERROR;
++    }
++
++    if(rc <= SWL_RC_ERROR) {
++        pEntry->commandPending = false;
++        pEntry->pending = false;
++        SAH_TRACEZ_ERROR(ME, "WiFi telemetry: asynchronous command failed (rc=%d)", rc);
++        return rc;
++    }
++
++    if(nlh->nlmsg_type == NLMSG_ERROR) {
++        struct nlmsgerr* e = (struct nlmsgerr*)nlmsg_data(nlh);
++        if(e->error == 0) {
++            pEntry->commandPending = false;
++            SAH_TRACEZ_INFO(ME,
++                "WiFi telemetry: asynchronous command ACK received; "
++                "waiting for vendor event");
++            return SWL_RC_DONE;
++        }
++
++        pEntry->commandPending = false;
++        pEntry->pending = false;
++        SAH_TRACEZ_ERROR(ME,
++            "WiFi telemetry: driver rejected command (err=%d) - "
++            "check interface is up and driver supports subcmd %u",
++            e->error, QCA_NL80211_VENDOR_SUBCMD_WLAN_TELEMETRY_WDEV_VAL);
++        return SWL_RC_ERROR;
++    }
++
++    pEntry->commandPending = false;
++    pEntry->pending = false;
++    return SWL_RC_DONE;
++}
++
++/**
++ * @brief Generate a unique 64-bit request ID (PID-shifted counter).
++ */
++static uint64_t s_teleGenerateRequestId(void) {
++    static uint32_t s_counter = 0;
++    s_counter++;
++    return ((uint64_t)getpid() << 32) | ((uint64_t)s_counter & TELE_REQ_ID_MASK);
++}
++
++static s_wifiTelemetryCacheEntry_t* s_teleFindCacheEntry(uint32_t ifIndex, bool create) {
++    int32_t freeIndex = -1;
++
++    for(uint32_t i = 0; i < TELE_CACHE_MAX_ENTRIES; i++) {
++        if(g_telemetryCtx.entries[i].used) {
++            if(g_telemetryCtx.entries[i].ifIndex == ifIndex)
++                return &g_telemetryCtx.entries[i];
++        } else if(freeIndex < 0) {
++            freeIndex = (int32_t)i;
++        }
++    }
++
++    if(!create || freeIndex < 0)
++        return NULL;
++
++    s_wifiTelemetryCacheEntry_t* pEntry = &g_telemetryCtx.entries[freeIndex];
++    memset(pEntry, 0, sizeof(*pEntry));
++    pEntry->used = true;
++    pEntry->ifIndex = ifIndex;
++    return pEntry;
++}
++
++static bool s_teleEnsureListener(wld_nl80211_state_t* state) {
++    if(!state)
++        return false;
++
++    if(g_telemetryCtx.listener)
++        return (g_telemetryCtx.state == state);
++
++    g_telemetryCtx.state = state;
++
++    wld_nl80211_evtHandlers_cb handlers;
++    memset(&handlers, 0, sizeof(handlers));
++
++    g_telemetryCtx.listener = wld_nl80211_addGlobalEvtListener(
++        state, NULL, &g_telemetryCtx, &handlers);
++    if(!g_telemetryCtx.listener) {
++        g_telemetryCtx.state = NULL;
++        SAH_TRACEZ_ERROR(ME, "WiFi telemetry: failed to add global event listener");
++        return false;
++    }
++
++    wld_nl80211_addVendorEvtListener(state, g_telemetryCtx.listener, s_teleVendorEvtCb);
++    return true;
++}
++
++/**
++ * @brief Queue the QCA WiFi telemetry vendor command.
++ *
++ * The command is asynchronous. The matching vendor event is parsed later
++ * by s_teleVendorEvtCb() and copied into the per-interface cache.
++ */
++static bool s_getWifiTelemetryPacketStats(const char* pIfaceName,
++                                          s_wifiTelemetryPktStats_t* pStats) {
++    if(!pIfaceName || !pStats)
++        return false;
++
++    memset(pStats, 0, sizeof(*pStats));
++
++    wld_nl80211_state_t* state = wld_nl80211_getSharedState();
++    if(!state) {
++        SAH_TRACEZ_ERROR(ME,
++            "WiFi telemetry: no shared nl80211 state - "
++            "pwhm nl80211 not initialised yet");
++        return false;
++    }
++
++    uint32_t ifIndex = if_nametoindex(pIfaceName);
++    if(ifIndex == 0) {
++        SAH_TRACEZ_ERROR(ME,
++            "WiFi telemetry: interface '%s' not found (if_nametoindex=0)",
++            pIfaceName);
++        return false;
++    }
++
++    if(!s_teleEnsureListener(state))
++        return false;
++
++    s_wifiTelemetryCacheEntry_t* pEntry = s_teleFindCacheEntry(ifIndex, true);
++    if(!pEntry) {
++        SAH_TRACEZ_ERROR(ME,
++            "WiFi telemetry: cache is full; cannot track interface '%s'",
++            pIfaceName);
++        return false;
++    }
++
++    time_t now = time(NULL);
++    if(pEntry->pending && !pEntry->commandPending &&
++       (now >= pEntry->lastRequest) &&
++       ((now - pEntry->lastRequest) >= TELE_EVENT_TIMEOUT_SEC)) {
++        pEntry->pending = false;
++        SAH_TRACEZ_WARNING(ME,
++            "WiFi telemetry: vendor event timeout for iface='%s'", pIfaceName);
++    }
++
++    s_wifiTelemetryPktStats_t cachedStats = pEntry->stats;
++    bool haveCachedStats = cachedStats.received;
++
++    bool refresh = !pEntry->pending && !pEntry->commandPending &&
++                   (!haveCachedStats ||
++                    (pEntry->lastRequest == 0) ||
++                    ((now >= pEntry->lastRequest) &&
++                     ((now - pEntry->lastRequest) >= TELE_CACHE_REFRESH_SEC)));
++
++    if(refresh) {
++        uint8_t objVal = (uint8_t)TELEMETRY_STATS_OBJ_VAP;
++        uint64_t reqId = s_teleGenerateRequestId();
++
++        memset(&pEntry->pendingStats, 0, sizeof(pEntry->pendingStats));
++        pEntry->pendingStats.requestId = reqId;
++        pEntry->lastRequest = now;
++        pEntry->pending = true;
++        pEntry->commandPending = true;
++
++        NL_ATTR_NESTED(vendorDataAttr, NL80211_ATTR_VENDOR_DATA);
++        NL_ATTRS_ADD(&vendorDataAttr.data.attribs, NL_ATTR_VAL(TELE_ATTR_OBJECT, objVal));
++
++        NL_ATTR_NESTED(featAttr, TELE_ATTR_FEATURE);
++        NL_ATTRS_ADD(&featAttr.data.attribs, NL_ATTR(TELE_FEAT_TX));
++        NL_ATTRS_ADD(&featAttr.data.attribs, NL_ATTR(TELE_FEAT_RX));
++        swl_unLiList_add(&vendorDataAttr.data.attribs, &featAttr);
++        NL_ATTRS_ADD(&vendorDataAttr.data.attribs, NL_ATTR_VAL(TELE_ATTR_REQUEST_ID, reqId));
++
++        SAH_TRACEZ_INFO(ME,
++            "WiFi telemetry: queueing asynchronous NL80211_CMD_VENDOR "
++            "[vendorId=0x%04x subcmd=%u ifIndex=%u reqId=0x%llx iface='%s']",
++            QCA_NL80211_VENDOR_ID,
++            QCA_NL80211_VENDOR_SUBCMD_WLAN_TELEMETRY_WDEV_VAL,
++            ifIndex,
++            (unsigned long long)reqId,
++            pIfaceName);
++
++        swl_rc_ne rc = wld_nl80211_sendVendorSubCmdAttr(
++            state,
++            QCA_NL80211_VENDOR_ID,
++            QCA_NL80211_VENDOR_SUBCMD_WLAN_TELEMETRY_WDEV_VAL,
++            &vendorDataAttr,
++            false,
++            false,
++            0,
++            ifIndex,
++            0,
++            s_teleAsyncAckHandler,
++            pEntry);
++
++        if(rc < SWL_RC_OK) {
++            pEntry->pending = false;
++            pEntry->commandPending = false;
++            SAH_TRACEZ_ERROR(ME,
++                "WiFi telemetry: failed to queue telemetry request (rc=%d) "
++                "for iface='%s'", rc, pIfaceName);
++        }
++    }
++
++    if(haveCachedStats) {
++        *pStats = cachedStats;
++        return true;
++    }
++
++    SAH_TRACEZ_INFO(ME,
++        "WiFi telemetry: request queued for iface='%s'; using RTM_GETLINK "
++        "values until the vendor event arrives", pIfaceName);
++    return false;
++}
++
+ 
+ /**
+  * FUNCTIONS
+@@ -146,25 +785,67 @@ static bool s_getRtmNewLinkInterfaceStats(const struct nlmsghdr* pMsg, const cha
+             if(ifaceNameMatched) {
+                 struct rtnl_link_stats* stats = (struct rtnl_link_stats*) (RTA_DATA(attribute));
+ 
+-                pInterfaceStats->BytesSent = stats->tx_bytes;
+-                pInterfaceStats->BytesReceived = stats->rx_bytes;
+-                pInterfaceStats->PacketsSent = stats->tx_packets;
+-                pInterfaceStats->PacketsReceived = stats->rx_packets;
+-                pInterfaceStats->ErrorsSent = stats->tx_errors;
+-                pInterfaceStats->ErrorsReceived = stats->rx_errors;
+-                pInterfaceStats->RetransCount = 0;
+-                pInterfaceStats->DiscardPacketsSent = stats->tx_dropped;
+-                pInterfaceStats->DiscardPacketsReceived = stats->rx_dropped;
+-                pInterfaceStats->UnicastPacketsSent = 0;
+-                pInterfaceStats->UnicastPacketsReceived = 0;
+-                pInterfaceStats->MulticastPacketsSent = 0;
+-                pInterfaceStats->MulticastPacketsReceived = stats->multicast;
+-                pInterfaceStats->BroadcastPacketsSent = 0;
+-                pInterfaceStats->BroadcastPacketsReceived = 0;
++                /* Populate basic stats from RTM_GETLINK */
++                pInterfaceStats->BytesSent                  = stats->tx_bytes;
++                pInterfaceStats->BytesReceived              = stats->rx_bytes;
++                pInterfaceStats->PacketsSent                = stats->tx_packets;
++                pInterfaceStats->PacketsReceived            = stats->rx_packets;
++                pInterfaceStats->RetransCount               = 0;
++                pInterfaceStats->DiscardPacketsSent         = stats->tx_dropped;
++                pInterfaceStats->DiscardPacketsReceived     = stats->rx_dropped;
++                pInterfaceStats->UnicastPacketsSent         = 0;
++                pInterfaceStats->UnicastPacketsReceived     = 0;
++                pInterfaceStats->MulticastPacketsSent       = 0;
++                pInterfaceStats->BroadcastPacketsSent       = 0;
++                pInterfaceStats->BroadcastPacketsReceived   = 0;
+                 pInterfaceStats->UnknownProtoPacketsReceived = 0;
+-                pInterfaceStats->FailedRetransCount = 0;
+-                pInterfaceStats->RetryCount = 0;
+-                pInterfaceStats->MultipleRetryCount = 0;
++                pInterfaceStats->FailedRetransCount         = 0;
++                pInterfaceStats->RetryCount                 = 0;
++                pInterfaceStats->MultipleRetryCount         = 0;
++
++                /* Fallback values from RTM_GETLINK (overridden by WiFi telemetry below) */
++                pInterfaceStats->ErrorsSent                 = stats->tx_errors;
++                pInterfaceStats->ErrorsReceived             = stats->rx_errors;
++                pInterfaceStats->MulticastPacketsReceived   = stats->multicast;
++
++
++                s_wifiTelemetryPktStats_t teleStats;
++                memset(&teleStats, 0, sizeof(teleStats));
++
++                if(s_getWifiTelemetryPacketStats(pIfaceName, &teleStats)) {
++                    /* Override with WiFi-specific values */
++                    pInterfaceStats->MulticastPacketsReceived = teleStats.mcastRxPackets;
++                    pInterfaceStats->UnicastPacketsReceived   = teleStats.ucastRxPackets;
++                    pInterfaceStats->ErrorsReceived           = teleStats.rxFailed;
++                    pInterfaceStats->DiscardPacketsReceived   = teleStats.rxFailed;
++                    pInterfaceStats->DiscardPacketsSent       = teleStats.txDropped;
++                    pInterfaceStats->ErrorsSent               = teleStats.txFailed;
++                    pInterfaceStats->MulticastPacketsSent     = teleStats.mcastTxPackets;
++                    pInterfaceStats->UnicastPacketsSent       = teleStats.ucastTxPackets;
++                    SAH_TRACEZ_INFO(ME,
++                        "WDEV DM stats iface='%s': bytes RX=%llu TX=%llu, packets RX=%u TX=%u, "
++                        "errors RX=%u TX=%u, discarded RX=%u TX=%u, "
++                        "multicast RX=%u TX=%u, unicast RX=%u TX=%u, broadcast TX=%u",
++                        pIfaceName,
++                        (unsigned long long)pInterfaceStats->BytesReceived,
++                        (unsigned long long)pInterfaceStats->BytesSent,
++                        pInterfaceStats->PacketsReceived, pInterfaceStats->PacketsSent,
++                        pInterfaceStats->ErrorsReceived, pInterfaceStats->ErrorsSent,
++                        pInterfaceStats->DiscardPacketsReceived, pInterfaceStats->DiscardPacketsSent,
++                        pInterfaceStats->MulticastPacketsReceived, pInterfaceStats->MulticastPacketsSent,
++                        pInterfaceStats->UnicastPacketsReceived, pInterfaceStats->UnicastPacketsSent,
++                        pInterfaceStats->BroadcastPacketsSent);
++                    pInterfaceStats->BroadcastPacketsSent     = teleStats.bcastTxPackets;
++                } else {
++                    SAH_TRACEZ_WARNING(ME,
++                        "WiFi telemetry unavailable for '%s', using RTM_GETLINK fallback "
++                        "(ErrorsReceived=%u, MulticastPacketsReceived=%u, ErrorsSent=%u) "
++                        "-- UnicastPackets/BroadcastPackets/MulticastPacketsSent will be 0",
++                        pIfaceName,
++                        pInterfaceStats->ErrorsReceived,
++                        pInterfaceStats->MulticastPacketsReceived,
++                        pInterfaceStats->ErrorsSent);
++                }
+ 
+                 return true;
+             }
+diff --git a/src/wld_radio.c b/src/wld_radio.c
+index 0d60bea4dc253472c47980e9cfa07541f45b6f0c..397a6243694891034ee343178c47bb9460077c55 100644
+--- a/src/wld_radio.c
++++ b/src/wld_radio.c
+@@ -963,9 +963,11 @@ static swl_rc_ne s_updateRadioStatsValues(amxd_object_t* const stats) {
+     T_Radio* pR = wld_rad_fromObj(amxd_object_get_parent(stats));
+     ASSERT_NOT_NULL(pR, SWL_RC_INVALID_PARAM, ME, "NULL");
+ 
+-    if(!(wld_rad_hasActiveVap(pR) || wld_rad_hasRunningEndpoint(pR)) || (pR->pFA->mfn_wrad_stats(pR) < 0)) {
+-        // Update the stats with Linux counters if we don't handle them in the plugin.
+-        wld_updateRadioStats(pR, NULL);
++    if(amxd_object_get_bool(stats, "Enable", NULL)) {
++        if(!(wld_rad_hasActiveVap(pR) || wld_rad_hasRunningEndpoint(pR)) || (pR->pFA->mfn_wrad_stats(pR) < 0)) {
++            // Update the stats with Linux counters if we don't handle them in the plugin.
++            wld_updateRadioStats(pR, NULL);
++        }
+     }
+ 
+     wld_statsmon_updateTemperature(pR, &pR->stats);
+diff --git a/src/wld_ssid.c b/src/wld_ssid.c
+index 84c24ddb42706ddb47f92cf99c974d3f5e5064cc..0f3150861504de206ed6248537fbfbdfe01c4046 100644
+--- a/src/wld_ssid.c
++++ b/src/wld_ssid.c
+@@ -87,6 +87,8 @@
+ 
+ #define ME "ssid"
+ 
++#define SSID_STATS_MIN_CACHE_INTERVAL_S  5
++
+ static char* SSID_SupStatus[] = {"Error", "LowerLayerDown", "NotPresent", "Dormant", "Unknown", "Down", "Up", 0};
+ 
+ static amxc_llist_t sSsidList = {NULL, NULL};
+@@ -1028,7 +1030,8 @@ static amxd_status_t s_updateSsidStatsValues(T_SSID* pSSID, amxd_object_t* stats
+     T_AccessPoint* pAP = (T_AccessPoint*) pSSID->AP_HOOK;
+     T_EndPoint* pEP = (T_EndPoint*) pSSID->ENDP_HOOK;
+ 
+-    if(debugIsEpPointer(pEP)) {
++    if(amxd_object_get_bool(stats, "Enable", NULL)) {
++        if(debugIsEpPointer(pEP)) {
+ 
+         T_EndPointStats epStats;
+         memset(&epStats, 0, sizeof(epStats));
+@@ -1041,17 +1044,22 @@ static amxd_status_t s_updateSsidStatsValues(T_SSID* pSSID, amxd_object_t* stats
+ 
+     } else if(debugIsVapPointer(pAP)) {
+ 
+-        if(pAP->status != APSTI_ENABLED) {
+-            memset(&pSSID->stats, 0, sizeof(T_Stats));
+-        } else if(pAP->pFA->mfn_wvap_update_ap_stats(pAP) < SWL_RC_OK) {
+-            /* Update the stats with Linux counters if we don't handle them in the vendor plugin. */
+-            wld_updateVAPStats(pAP, NULL);
++        swl_timeMono_t now = swl_time_getMonoSec();
++        if((now - pSSID->stats.latestStatsUpdateTime) >= SSID_STATS_MIN_CACHE_INTERVAL_S) {
++            if(pAP->status != APSTI_ENABLED) {
++                memset(&pSSID->stats, 0, sizeof(T_Stats));
++            } else if(pAP->pFA->mfn_wvap_update_ap_stats(pAP) < SWL_RC_OK) {
++                /* Update the stats with Linux counters if we don't handle them in the vendor plugin. */
++                wld_updateVAPStats(pAP, NULL);
++            }
++            pSSID->stats.latestStatsUpdateTime = now;
+         }
+ 
+     } else {
+         SAH_TRACEZ_INFO(ME, "%s: no mapped AP/EP", pSSID->Name);
+         return amxd_status_unknown_error;
+     }
++    }
+     ASSERTS_NOT_NULL(stats, amxd_status_ok, ME, "Nothing to copy, only refresh");
+     return wld_util_stats2Obj(stats, &pSSID->stats);
+ }
+
