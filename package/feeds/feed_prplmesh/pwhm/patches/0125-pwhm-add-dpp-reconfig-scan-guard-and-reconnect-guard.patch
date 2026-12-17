@@ -1,0 +1,311 @@
+From: Abhi Teja Cholleti <abhiteja.cholleti@example.com>
+Date: Thu, 17 Dec 2026 00:00:00 +0000
+Subject: [PATCH] pwhm: add DPP reconfig, scan guard and reconnect guard
+
+Signed-off-by: Abhi Teja Cholleti <abhiteja.cholleti@example.com>
+---
+ include/wld/wld.h                      |   3 +++
+ odl/wld_endpoint.odl                   |  28 ++++++++++++++++++++++++++++
+ src/Plugin/wifiGen_eventHandlers.c     |   9 +++++++++
+ src/wld_endpoint.c                     | 188 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 228 insertions(+)
+
+--- a/include/wld/wld.h
++++ b/include/wld/wld.h
+@@ -2258,6 +2258,9 @@ struct S_EndPoint {
+     char* dppPending1905Connector;
+     char* dppPending1905CSign;
+     char* dppPending1905NetAccessKey;
++    /* DPP chirp / Reconfiguration running until then: the reconnect timer leaves the
++     * wpa_supplicant config alone (a RECONFIGURE would abort the DPP exchange). */
++    swl_timeMono_t dppBusyUntil;
+
+     bool WPS_Enable;                                /* WPS enabled? */
+     int WPS_Configured;                             /* Not in ODL but required */
+--- a/odl/wld_endpoint.odl
++++ b/odl/wld_endpoint.odl
+@@ -881,6 +881,34 @@
+ 			/** Triggers a chirp message to start authentication */
+ 			bool chirp(%in uint32 id, %in string netrole, %in uint32 iterations);
+
++			/**
++			 * Starts DPP Reconfiguration (DPP_RECONFIG) on a DPP-provisioned network
++			 * (Connector + C-sign-key + netAccessKey): the Enrollee sends Reconfig
++			 * Announcements so the Configurator can push new credentials.
++			 * @param id wpa_supplicant network id (see listDppNetworks)
++			 * @param iterations number of announcement rounds (0: wpa_supplicant default)
++			 * @param netrole optional netRole (e.g. "mapAgent"); only honoured by a
++			 *        wpa_supplicant that supports "netrole=" on DPP_RECONFIG
++			 */
++			bool dppReconfig(%in uint32 id, %in uint32 iterations, %in string netrole);
++
++			/** Stops an ongoing DPP chirp (DPP_STOP_CHIRP). */
++			bool stopChirp();
++
++			/** Stops an ongoing DPP listen (DPP_STOP_LISTEN). */
++			bool stopListen();
++
++			/**
++			 * DPP scan guard: disables every enabled wpa_supplicant network on this
++			 * endpoint and aborts the scan in flight, so background scans do not cancel
++			 * the DPP chirp/listen. Returns the comma separated ids of the networks it
++			 * disabled ("" if none), to be handed back to dppResumeNetworks().
++			 */
++			string dppPauseNetworks();
++
++			/** Re-enables the networks returned by dppPauseNetworks() ("1,3"). */
++			bool dppResumeNetworks(%in string ids);
++
+ 			/** Generates bootstrap info for prplMesh and returns "id=<id>\nuri=<uri>". */
+ 			string dpp_bootstrap_gen_info(%in string curve, %in uint32 chan,
+ 			                              %in uint32 operatingclass, %in string key);
+--- a/src/Plugin/wifiGen_eventHandlers.c
++++ b/src/Plugin/wifiGen_eventHandlers.c
+@@ -403,6 +403,8 @@ static void s_sendEpDppCredentials(T_EndPoint* pEP) {
+     amxc_var_add_key(cstring_t, &notif, "CSign", pEP->dppPendingCSign ? pEP->dppPendingCSign : "");
+     amxc_var_add_key(cstring_t, &notif, "NetAccessKey", pEP->dppPendingNetAccessKey ? pEP->dppPendingNetAccessKey : "");
+     amxc_var_add_key(cstring_t, &notif, "PPKey", pEP->dppPendingPPKey ? pEP->dppPendingPPKey : "");
++    /* The DPP exchange delivered its credentials: let the normal reconnect run again. */
++    pEP->dppBusyUntil = 0;
+     SAH_TRACEZ_WARNING(ME, "%s: notify DPP credentialsReceived ssid(%s) akm(%s) securitymode(%s) (keys redacted)",
+                        pEP->Name, pEP->dppPendingSsid, pEP->dppPendingAkm ? pEP->dppPendingAkm : "", secMode);
+     amxd_object_trigger_signal(dppObj, "credentialsReceived", &notif);
+@@ -440,6 +442,11 @@ static void s_handleEpDppCredentialEvent(T_EndPoint* pEP, char* eventName, char*
+         s_clearEpPendingDpp1905(pEP);
+         return;
+     }
++    if(swl_str_matches(eventName, "DPP-FAIL") &&
++       (strstr(msgData, "Already in DPP authentication exchange") != NULL)) {
++        /* duplicate Auth Request while an exchange runs: that exchange goes on */
++        return;
++    }
+     if(swl_str_matches(eventName, "DPP-CONF-FAILED") ||
+        swl_str_matches(eventName, "DPP-FAIL") ||
+        swl_str_matches(eventName, "DPP-AUTH-INIT-FAILED") ||
+@@ -447,6 +454,8 @@ static void s_handleEpDppCredentialEvent(T_EndPoint* pEP, char* eventName, char*
+        swl_str_matches(eventName, "CTRL-EVENT-TERMINATING")) {
+         s_clearEpPendingDppConfObj(pEP);
+         s_clearEpPendingDpp1905(pEP);
++        /* The DPP exchange is over (prplMesh restarts it with a new chirp if needed). */
++        pEP->dppBusyUntil = 0;
+         return;
+     }
+
+--- a/src/wld_endpoint.c
++++ b/src/wld_endpoint.c
+@@ -62,6 +62,10 @@
+
+ #define ME "ep"
+
++/* How long a DPP chirp / Reconfiguration keeps the reconnect timer off (refreshed by every
++ * new chirp/dppReconfig call; prplMesh issues one about every 60 s while it runs). */
++#define WLD_EP_DPP_BUSY_SEC 70
++
+ #include <stdlib.h>
+ #include <debug/sahtrace.h>
+
+@@ -2443,6 +2447,14 @@ static void endpoint_reconnect_handler(amxp_timer_t* timer _UNUSED, void* userda
+         return;
+     }
+
++    /* A reconnect rewrites and reloads the wpa_supplicant config (RECONFIGURE) and re-enables
++     * every network: the DPP chirp/Reconfiguration in progress loses its network and stops
++     * sending Announcements, and the reconnect scan cancels its listen. Wait for it. */
++    if(swl_time_getMonoSec() < pEP->dppBusyUntil) {
++        SAH_TRACEZ_WARNING(ME, "%s: skip reconnect - DPP exchange in progress", pEP->alias);
++        return;
++    }
++
+     chanspec = wld_rad_getSwlChanspec(pRad);
+     uint32_t curStateTime = (uint32_t) (swl_time_getMonoSec() - pRad->changeInfo.lastStatusChange);
+     uint32_t clearTimeSec = wld_channel_get_band_clear_time(chanspec) / 1000;
+@@ -3152,6 +3164,7 @@ amxd_status_t _chirp(amxd_object_t* obj,
+         amxc_var_set(bool, retMap, false);
+         return amxd_status_unknown_error;
+     }
++    pEP->dppBusyUntil = swl_time_getMonoSec() + WLD_EP_DPP_BUSY_SEC;
+
+     amxc_var_set(bool, retMap, true);
+
+@@ -3174,6 +3187,181 @@ static void s_dppLogEpState(T_EndPoint* pEP, const char* operation) {
+                     pEP->enable, pEP->status, pEP->Name);
+ }
+
++static amxd_status_t s_dppSimpleCmd(amxd_object_t* obj, const char* command, amxc_var_t* retMap) {
++    T_EndPoint* pEP = wld_ep_fromObj(amxd_object_get_parent(obj));
++    ASSERTS_TRUE(s_dppCtrlReady(pEP), amxd_status_not_supported, ME,
++                 "DPP wpa_ctrl is not ready");
++    char cmd[64] = {0};
++    swl_str_copy(cmd, sizeof(cmd), command);
++    bool ok = wld_wpaCtrl_sendCmdCheckResponse(pEP->wpaCtrlInterface, cmd, "OK");
++    SAH_TRACEZ_INFO(ME, "%s: %s result=%d", pEP->alias, command, ok);
++    amxc_var_set(bool, retMap, ok);
++    return ok ? amxd_status_ok : amxd_status_unknown_error;
++}
++
++amxd_status_t _dppReconfig(amxd_object_t* obj,
++                           amxd_function_t* func _UNUSED,
++                           amxc_var_t* args,
++                           amxc_var_t* retMap) {
++    T_EndPoint* pEP = wld_ep_fromObj(amxd_object_get_parent(obj));
++    s_dppLogEpState(pEP, "reconfig start");
++    ASSERTS_TRUE(s_dppCtrlReady(pEP), amxd_status_not_supported, ME,
++                 "DPP wpa_ctrl is not ready");
++
++    uint32_t id = GET_UINT32(args, "id");
++    uint32_t iterations = GET_UINT32(args, "iterations");
++    const char* netrole = GET_CHAR(args, "netrole");
++    if(!swl_str_isEmpty(netrole) && (strpbrk(netrole, " \t\r\n") != NULL)) {
++        SAH_TRACEZ_ERROR(ME, "%s: DPP reconfig: invalid netrole '%s'", pEP->alias, netrole);
++        amxc_var_set(bool, retMap, false);
++        return amxd_status_invalid_arg;
++    }
++
++    /* wpa_supplicant checks that network <id> holds dpp_connector + dpp_netaccesskey +
++     * dpp_csign and that no DPP authentication is pending; it stops a running chirp itself
++     * and disconnects the network if still associated. */
++    char cmd[128] = {0};
++    int len = snprintf(cmd, sizeof(cmd), "DPP_RECONFIG %u", id);
++    if(iterations > 0) {
++        len += snprintf(cmd + len, sizeof(cmd) - len, " iter=%u", iterations);
++    }
++    if(!swl_str_isEmpty(netrole)) {
++        snprintf(cmd + len, sizeof(cmd) - len, " netrole=%s", netrole);
++    }
++    bool ok = wld_wpaCtrl_sendCmdCheckResponse(pEP->wpaCtrlInterface, cmd, "OK");
++    SAH_TRACEZ_INFO(ME, "%s: DPP reconfig command='%s' result=%d", pEP->alias, cmd, ok);
++    if(!ok) {
++        SAH_TRACEZ_ERROR(ME, "%s: DPP_RECONFIG %u failed", pEP->alias, id);
++    } else {
++        pEP->dppBusyUntil = swl_time_getMonoSec() + WLD_EP_DPP_BUSY_SEC;
++    }
++    amxc_var_set(bool, retMap, ok);
++    return ok ? amxd_status_ok : amxd_status_unknown_error;
++}
++
++amxd_status_t _stopChirp(amxd_object_t* obj,
++                         amxd_function_t* func _UNUSED,
++                         amxc_var_t* args _UNUSED,
++                         amxc_var_t* retMap) {
++    T_EndPoint* pEP = wld_ep_fromObj(amxd_object_get_parent(obj));
++    if(pEP != NULL) {
++        pEP->dppBusyUntil = 0;
++    }
++    return s_dppSimpleCmd(obj, "DPP_STOP_CHIRP", retMap);
++}
++
++amxd_status_t _stopListen(amxd_object_t* obj,
++                          amxd_function_t* func _UNUSED,
++                          amxc_var_t* args _UNUSED,
++                          amxc_var_t* retMap) {
++    return s_dppSimpleCmd(obj, "DPP_STOP_LISTEN", retMap);
++}
++
++/*
++ * DPP scan guard. While wpa_supplicant has an enabled network it keeps scanning for it, and
++ * every scan cancels the remain-on-channel the DPP chirp/listen is waiting on, so the
++ * Configurator's Auth Request is missed. Disable the enabled networks (not the ones already
++ * disabled, they are not ours to re-enable) and abort the scan in flight; the caller keeps the
++ * returned ids and hands them back to dppResumeNetworks() when the DPP exchange is over.
++ */
++amxd_status_t _dppPauseNetworks(amxd_object_t* obj,
++                                amxd_function_t* func _UNUSED,
++                                amxc_var_t* args _UNUSED,
++                                amxc_var_t* retMap) {
++    T_EndPoint* pEP = wld_ep_fromObj(amxd_object_get_parent(obj));
++    ASSERTS_TRUE(s_dppCtrlReady(pEP), amxd_status_not_supported, ME,
++                 "DPP wpa_ctrl is not ready");
++
++    char reply[8192] = {0};
++    swl_rc_ne ret = wld_wpaCtrl_sendCmdFmtGetResponse(pEP->wpaCtrlInterface, reply, sizeof(reply),
++                                                      "%s", "LIST_NETWORKS");
++    if((ret != SWL_RC_OK) || swl_str_matches(reply, "FAIL")) {
++        SAH_TRACEZ_ERROR(ME, "%s: DPP scan guard: LIST_NETWORKS failed rc=%d", pEP->alias, ret);
++        return amxd_status_unknown_error;
++    }
++
++    char ids[512] = {0};
++    size_t idsLen = 0;
++    uint32_t count = 0;
++    char* save = NULL;
++    char* line = strtok_r(reply, "\n", &save); /* header row */
++    for(line = (line != NULL) ? strtok_r(NULL, "\n", &save) : NULL; line != NULL;
++        line = strtok_r(NULL, "\n", &save)) {
++        /* "id<TAB>ssid<TAB>bssid<TAB>flags": only look at the flags column, an SSID may
++         * contain any text. */
++        const char* flags = strrchr(line, '\t');
++        if((flags != NULL) && (strstr(flags, "[DISABLED]") != NULL)) {
++            continue;
++        }
++        char* end = NULL;
++        long id = strtol(line, &end, 10);
++        if((end == line) || (*end != '\t') || (id < 0)) {
++            continue;
++        }
++        if(wld_wpaCtrl_sendCmdFmtCheckResponse(pEP->wpaCtrlInterface, "OK", "DISABLE_NETWORK %ld",
++                                               id) != SWL_RC_OK) {
++            SAH_TRACEZ_WARNING(ME, "%s: DPP scan guard: DISABLE_NETWORK %ld failed", pEP->alias, id);
++            continue;
++        }
++        int written = snprintf(ids + idsLen, sizeof(ids) - idsLen, "%s%ld",
++                               (idsLen > 0) ? "," : "", id);
++        if((written < 0) || ((size_t) written >= sizeof(ids) - idsLen)) {
++            /* No room to report it back: do not leave it disabled behind the caller's back. */
++            ids[idsLen] = '\0';
++            wld_wpaCtrl_sendCmdFmtCheckResponse(pEP->wpaCtrlInterface, "OK", "ENABLE_NETWORK %ld", id);
++            SAH_TRACEZ_ERROR(ME, "%s: DPP scan guard: id list full, network %ld left enabled",
++                             pEP->alias, id);
++            continue;
++        }
++        idsLen += written;
++        count++;
++    }
++
++    /* Stop a scan already in flight; with no enabled network no new one is scheduled.
++     * Replies FAIL when no scan is running, which is fine. */
++    char abortCmd[] = "ABORT_SCAN";
++    wld_wpaCtrl_sendCmdCheckResponse(pEP->wpaCtrlInterface, abortCmd, "OK");
++
++    SAH_TRACEZ_INFO(ME, "%s: DPP scan guard on - %u network(s) disabled [%s]", pEP->alias, count, ids);
++    amxc_var_set(cstring_t, retMap, ids);
++    return amxd_status_ok;
++}
++
++amxd_status_t _dppResumeNetworks(amxd_object_t* obj,
++                                 amxd_function_t* func _UNUSED,
++                                 amxc_var_t* args,
++                                 amxc_var_t* retMap) {
++    T_EndPoint* pEP = wld_ep_fromObj(amxd_object_get_parent(obj));
++    ASSERTS_TRUE(s_dppCtrlReady(pEP), amxd_status_not_supported, ME,
++                 "DPP wpa_ctrl is not ready");
++
++    const char* ids = GET_CHAR(args, "ids");
++    bool ok = true;
++    uint32_t count = 0;
++    const char* pos = ids;
++    while(!swl_str_isEmpty(pos)) {
++        char* end = NULL;
++        long id = strtol(pos, &end, 10);
++        if((end == pos) || (id < 0)) {
++            SAH_TRACEZ_ERROR(ME, "%s: DPP scan guard: invalid network id list '%s'", pEP->alias, ids);
++            ok = false;
++            break;
++        }
++        if(wld_wpaCtrl_sendCmdFmtCheckResponse(pEP->wpaCtrlInterface, "OK", "ENABLE_NETWORK %ld",
++                                               id) == SWL_RC_OK) {
++            count++;
++        } else {
++            SAH_TRACEZ_WARNING(ME, "%s: DPP scan guard: ENABLE_NETWORK %ld failed", pEP->alias, id);
++            ok = false;
++        }
++        pos = (*end == ',') ? end + 1 : end;
++    }
++    SAH_TRACEZ_INFO(ME, "%s: DPP scan guard off - %u network(s) re-enabled [%s]", pEP->alias, count,
++                    ids ? ids : "");
++    amxc_var_set(bool, retMap, ok);
++    return ok ? amxd_status_ok : amxd_status_unknown_error;
++}
++
+ amxd_status_t _dpp_bootstrap_gen_info(amxd_object_t* obj,
+                                        amxd_function_t* func _UNUSED,
+                                        amxc_var_t* args,
