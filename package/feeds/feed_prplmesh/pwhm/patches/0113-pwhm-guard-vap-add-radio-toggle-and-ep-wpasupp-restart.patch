@@ -1,0 +1,43 @@
+From: Deepak Kumar <deepaku@qti.qualcomm.com>
+Date: Wed, 25 Nov 2026 00:00:00 +0530
+Subject: [PATCH] pwhm: avoid wpa_supplicant restart on ep enable when already
+ running
+
+wifiGen_rad_addVapExt() already guards its radio disable/enable toggle on
+whether s_checkAndProcessMbssBMacChange() actually shifted the mbss base
+MAC, so that part of the original issue is covered upstream.
+
+s_checkEpDependency() still unconditionally issued a hard
+STOP+rewrite+START of wpa_supplicant whenever GEN_FSM_ENABLE_EP was set,
+even if wpa_supplicant was already running on that EndPoint (e.g.
+following a sibling VAP add). This killed and restarted wpa_supplicant
+mid WPS negotiation, wiping the in-progress/learned configuration from
+the wpa_supplicant config file. Now GEN_FSM_UPDATE_WPASUPP (live
+reconfiguration) is used instead when wpa_supplicant is already running,
+and only GEN_FSM_START_WPASUPP (full stop/rewrite/start) is used when it
+is not.
+
+Signed-off-by: Deepak Kumar <deepaku@qti.qualcomm.com>
+---
+ src/Plugin/wifiGen_fsm.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+--- a/src/Plugin/wifiGen_fsm.c
++++ b/src/Plugin/wifiGen_fsm.c
+@@ -3506,9 +3506,13 @@
+             setBitLongArray(pEP->fsm.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_START_WPASUPP);
+         }
+     }
+-    if(isBitSetLongArray(pEP->fsm.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_ENABLE_EP)) {
+-        setBitLongArray(pEP->fsm.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_START_WPASUPP);
+-    }
++    if(isBitSetLongArray(pEP->fsm.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_ENABLE_EP)) {
++        if(!wifiGen_wpaSupp_isRunning(pEP)) {
++            setBitLongArray(pEP->fsm.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_START_WPASUPP);
++        } else {
++            setBitLongArray(pEP->fsm.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_UPDATE_WPASUPP);
++        }
++    }
+     T_SSID* pSSID = pEP->pSSID;
+     ASSERT_NOT_NULL(pSSID, , ME, "%s: no ssid ctx", pEP->alias);
+     if(isBitSetLongArray(pEP->fsm.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_START_WPASUPP) ||

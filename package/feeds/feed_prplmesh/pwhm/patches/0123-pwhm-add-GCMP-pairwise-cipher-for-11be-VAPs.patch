@@ -1,0 +1,51 @@
+From: Dheeraj Kaniyala Melinapanja <dkaniyal@qti.qualcomm.com>
+Date: Tue, 15 Dec 2026 15:29:22 +0530
+Subject: [PATCH] pwhm: add GCMP pairwise cipher for 11be VAPs
+
+For 11be-enabled VAPs in WPA3-SAE, WPA2/WPA3 transition and OWE modes,
+pWHM only advertised "CCMP GCMP-256" as pairwise ciphers, while QSDK
+advertises "GCMP CCMP GCMP-256". Add GCMP (GCMP-128) to wpa_pairwise and
+rsn_pairwise so the RSNE matches QSDK and clients preferring GCMP-128 on
+MLO links can negotiate it.
+
+Signed-off-by: Dheeraj Kaniyala Melinapanja <dkaniyal@qti.qualcomm.com>
+---
+ src/nl80211/wld_hostapd_cfgFile.c | 12 ++++++------
+ 1 file changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/src/nl80211/wld_hostapd_cfgFile.c b/src/nl80211/wld_hostapd_cfgFile.c
+--- a/src/nl80211/wld_hostapd_cfgFile.c
++++ b/src/nl80211/wld_hostapd_cfgFile.c
+@@ -1811,8 +1811,8 @@
+                                  (pAP->IEEE80211rEnable ? " FT-PSK FT-SAE" : ""),
+                                  (pAP->IEEE80211rEnable && enableVap11be ? " FT-SAE-EXT-KEY" : ""),
+                                  (pAP->eppke ? " EPPKE" : ""));
+-        swl_mapChar_add(vapConfigMap, "wpa_pairwise", enableVap11be ? "CCMP GCMP-256" : "CCMP");
+-        swl_mapChar_add(vapConfigMap, "rsn_pairwise", enableVap11be ? "CCMP GCMP-256" : "CCMP");
++        swl_mapChar_add(vapConfigMap, "wpa_pairwise", enableVap11be ? "CCMP GCMP GCMP-256" : "CCMP");
++        swl_mapChar_add(vapConfigMap, "rsn_pairwise", enableVap11be ? "CCMP GCMP GCMP-256" : "CCMP");
+         swl_mapCharFmt_addValInt32(vapConfigMap, "wpa_group_rekey", pAP->rekeyingInterval);
+         swl_mapChar_add(vapConfigMap, "wpa_ptk_rekey", "0");
+         swl_mapChar_add(vapConfigMap, wpa_key_str, pAP->keyPassPhrase);
+@@ -1842,8 +1842,8 @@
+                                  (enableVap11be ? "SAE SAE-EXT-KEY" : "SAE"),
+                                  (pAP->IEEE80211rEnable ? (enableVap11be ? " FT-SAE FT-SAE-EXT-KEY" : " FT-SAE") : ""),
+                                  (pAP->eppke ? " EPPKE" : ""));
+-        swl_mapChar_add(vapConfigMap, "wpa_pairwise", enableVap11be ? "CCMP GCMP-256" : "CCMP");
+-        swl_mapChar_add(vapConfigMap, "rsn_pairwise", enableVap11be ? "CCMP GCMP-256" : "CCMP");
++        swl_mapChar_add(vapConfigMap, "wpa_pairwise", enableVap11be ? "CCMP GCMP GCMP-256" : "CCMP");
++        swl_mapChar_add(vapConfigMap, "rsn_pairwise", enableVap11be ? "CCMP GCMP GCMP-256" : "CCMP");
+         swl_mapCharFmt_addValInt32(vapConfigMap, "wpa_group_rekey", pAP->rekeyingInterval);
+         swl_mapChar_add(vapConfigMap, "wpa_ptk_rekey", "0");
+         // If sae_password is set, wpa_passphrase is ignored by hostapd
+@@ -1867,8 +1867,8 @@
+     case SWL_SECURITY_APMODE_OWE:
+     {
+         swl_mapChar_add(vapConfigMap, "wpa", "2");
+-        swl_mapChar_add(vapConfigMap, "wpa_pairwise", enableVap11be ? "CCMP GCMP-256" : "CCMP");
+-        swl_mapChar_add(vapConfigMap, "rsn_pairwise", enableVap11be ? "CCMP GCMP-256" : "CCMP");
++        swl_mapChar_add(vapConfigMap, "wpa_pairwise", enableVap11be ? "CCMP GCMP GCMP-256" : "CCMP");
++        swl_mapChar_add(vapConfigMap, "rsn_pairwise", enableVap11be ? "CCMP GCMP GCMP-256" : "CCMP");
+         swl_mapChar_add(vapConfigMap, "wpa_key_mgmt", "OWE");
+         swl_mapChar_add(vapConfigMap, "ieee80211w", "2");
+         T_AccessPoint* transitionAp;

@@ -1,0 +1,49 @@
+From: Deepak Kumar <deepaku@qti.qualcomm.com>
+Date: Sat, 28 Nov 2026 00:00:00 +0530
+Subject: [PATCH] pwhm: fall back to defaults on invalid/empty saved conf
+
+wld_persist_onStart() picks between restoring the saved odl conf and
+loading the plugin's dm-defaults purely based on swl_fileUtils_existsFile():
+if the saved conf path exists at all, it is parsed, and the dm-defaults
+branch (which also calls wld_vendorModuleMgr_loadDefaultsAll()) is skipped
+entirely - even when the saved conf file is empty or otherwise fails to
+parse.
+
+When the saved conf file exists but is empty (e.g. a fresh/first-boot
+image where the file is pre-created but never yet written), amxo_parser_parse_file()
+fails ("Fail to load conf: (status:1)"), wld_persist_onStart() logs the
+error and returns, and none of the dm-defaults are ever applied. Persistent
+parameters that have no other initializer - e.g. Radio.Channel - are then
+left at their raw unset value (0) instead of a proper default. Later, the
+one-shot deferred full radio sync (syncData_Radio2OBJ()) ends up trying to
+commit that stale/unset Channel value as part of its single atomic
+transaction, which gets rejected by the Channel validator ("invalid channel 0"),
+aborting the whole transaction and permanently leaving Name, BaseMACAddress,
+ChipsetVendor, etc. empty on the Radio object.
+
+Make the saved-conf parse failure fall back to the same defaults-loading
+path used when no saved conf exists at all, so an empty/corrupt saved conf
+behaves like "nothing saved yet" instead of "nothing initialized".
+
+Signed-off-by: Deepak Kumar <deepaku@qti.qualcomm.com>
+---
+ src/Features/persist/wld_persist_on.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+--- a/src/Features/persist/wld_persist_on.c
++++ b/src/Features/persist/wld_persist_on.c
+@@ -116,6 +116,14 @@
+     amxo_parser_t* parser = get_wld_plugin_parser();
+     if(s_getSavedConfPath(&confPath) && swl_fileUtils_existsFile(amxc_string_get(&confPath, 0))) {
+         rv = amxo_parser_parse_file(parser, amxc_string_get(&confPath, 0), rootObj);
++        if(rv != 0) {
++            SAH_TRACEZ_WARNING(ME, "Saved conf %s is invalid or empty (status:%d) (msg:%s), falling back to defaults",
++                                amxc_string_get(&confPath, 0),
++                                amxo_parser_get_status(parser),
++                                amxo_parser_get_message(parser));
++            rv = amxo_parser_parse_string(parser, "include '${odl.dm-defaults}';", rootObj);
++            wld_vendorModuleMgr_loadDefaultsAll();
++        }
+     } else {
+         rv = amxo_parser_parse_string(parser, "include '${odl.dm-defaults}';", rootObj);
+         wld_vendorModuleMgr_loadDefaultsAll();

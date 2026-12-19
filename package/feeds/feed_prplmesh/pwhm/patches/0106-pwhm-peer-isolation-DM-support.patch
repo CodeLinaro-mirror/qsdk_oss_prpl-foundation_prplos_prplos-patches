@@ -1,0 +1,885 @@
+From: Dheeraj Kaniyala Melinapanja <dkaniyal@qti.qualcomm.com>
+Subject: [PATCH] pwhm: add per-station PeerIsolation data model
+
+Add WiFi.AccessPoint.{i}.PeerIsolation to isolate chosen stations from the
+other stations of the same BSS. The object has Enable, a persistent
+Entry.{j}.MACAddress list, and the addEntry(mac) / delEntry(mac) methods.
+
+The feature is driven through the hostapd ctrl interface, like hostapd_cli
+(ADD_ISOLATED_STA, DEL_ISOLATED_STA, SHOW_ISOLATED_STA, SET_STA_ISOLATED).
+There is no nl80211 path, and AssociatedDevice gets no Isolate parameter.
+The data model is the source of truth: hostapd is reconciled with it on any
+change, and when hostapd becomes ready. The list is also written to the
+hostapd config as isolated_sta_list= at hostapd start.
+
+Signed-off-by: Dheeraj Kaniyala Melinapanja <dkaniyal@qti.qualcomm.com>
+---
+ include/wld/wld.h                  |   9 +
+ include/wld/wld_accesspoint.h      |   4 +
+ include/wld/wld_hostapd_ap_api.h   |   4 +
+ include_priv/Plugin/wifiGen_vap.h  |   2 +
+ odl/wld_accesspoint.odl            |  43 +++
+ src/ApMgt/wld_ap_peerIsolation.c   | 414 +++++++++++++++++++++++++++++
+ src/Plugin/wifiGen.c               |   2 +
+ src/Plugin/wifiGen_eventHandlers.c |   1 +
+ src/Plugin/wifiGen_fsm.c           |   1 +
+ src/Plugin/wifiGen_vap.c           |  45 ++++
+ src/nl80211/wld_hostapd_ap_api.c   | 109 ++++++++
+ src/nl80211/wld_hostapd_cfgFile.c  |  21 ++
+ src/wld_accesspoint.c              |   1 +
+ src/wld_functionTable.c            |  12 +
+ 14 files changed, 668 insertions(+)
+ create mode 100644 src/ApMgt/wld_ap_peerIsolation.c
+
+diff --git a/include/wld/wld.h b/include/wld/wld.h
+index 08cf63c..725583a 100644
+--- a/include/wld/wld.h
++++ b/include/wld/wld.h
+@@ -238,6 +238,8 @@ enum {
+ #define MAXNROF_ENDPOINT      (32)
+ #define MAXNROF_SSID  (MAXNROF_ACCESSPOINT + MAXNROF_ENDPOINT)
+ 
++#define WLD_PEER_ISOLATION_MAX_ENTRIES (64)
++
+ #define MAXNROF_MFENTRY       (32)
+ #define MAXNROF_PFENTRY       (32)
+ 
+@@ -2178,6 +2180,9 @@ struct S_ACCESSPOINT {
+     wld_nl80211_listener_t* nl80211Listener;  /* nl80211 events listener */
+     wld_wpaCtrlInterface_t* wpaCtrlInterface; /* wpaCtrlInterface to hostapd interface */
+     bool clientIsolationEnable;
++    bool peerIsolationEnable;                 /* PeerIsolation.Enable: apply the per-station isolation list */
++    uint32_t peerIsolationCount;              /* nr of entries in the per-station isolation list */
++    swl_macBin_t peerIsolationList[WLD_PEER_ISOLATION_MAX_ENTRIES]; /* per-station isolation list */
+     uint32_t lastDevIndex;
+     wld_extMod_dataList_t extDataList;        /* list of extention data for non-chipset vendor modules */
+     amxc_llist_t llIntfWds;                   /* list of wds interface related to this VAP (wld_wds_intf_t) */
+@@ -2642,6 +2647,8 @@ typedef int (APIENTRY* PFN_WVAP_PF_SYNC)(T_AccessPoint* vap, int set);
+ typedef int (APIENTRY* PFN_WVAP_KICK_STA)(T_AccessPoint* vap, char* buf, int bufsize, int set);
+ typedef int (APIENTRY* PFN_WVAP_KICK_STA_REASON)(T_AccessPoint* vap, char* buf, int bufsize, int reason);
+ typedef swl_rc_ne (APIENTRY* PFN_WVAP_DISASSOC_STA_REASON)(T_AccessPoint* vap, swl_macBin_t* sta_mac, int reason);
++typedef swl_rc_ne (APIENTRY* PFN_WVAP_ISOLATED_STA_SYNC)(T_AccessPoint* vap, const swl_macBin_t* sta_mac, bool isolated);
++typedef swl_rc_ne (APIENTRY* PFN_WVAP_SET_STA_ISOLATED)(T_AccessPoint* vap, const swl_macBin_t* sta_mac, bool isolated);
+ 
+ /**
+  * Function pointer type for advertising TID-to-Link mapping configuration
+@@ -2917,6 +2924,8 @@ typedef struct S_CWLD_FUNC_TABLE {
+     PFN_WVAP_KICK_STA mfn_wvap_kick_sta;                         /**< Disconnect a connected Station from the VAP */
+     PFN_WVAP_KICK_STA_REASON mfn_wvap_kick_sta_reason;           /**< Disconnect a connected Station from the VAP with reason code */
+     PFN_WVAP_DISASSOC_STA_REASON mfn_wvap_disassoc_sta_reason;   /**< Disassociate a connected Station from the VAP with reason code */
++    PFN_WVAP_ISOLATED_STA_SYNC mfn_wvap_isolated_sta_sync;       /**< Add/Remove a Station in the VAP isolation list (pre- or post-association) */
++    PFN_WVAP_SET_STA_ISOLATED mfn_wvap_set_sta_isolated;         /**< Isolate/Un-isolate a connected Station (runtime only) */
+     PFN_WVAP_TTLM_CONFIG mfn_wvap_ttlm_config;                   /**< TID To Link configuration */
+ 
+     /*
+diff --git a/include/wld/wld_accesspoint.h b/include/wld/wld_accesspoint.h
+index 394c3f9..26645b1 100644
+--- a/include/wld/wld_accesspoint.h
++++ b/include/wld/wld_accesspoint.h
+@@ -205,6 +205,10 @@ typedef struct {
+     swl_macBin_t kickList[WLD_MAC_MAXBAN];
+     uint32_t staToKick;
+ } wld_banlist_t;
++void wld_ap_peerIsolation_init(T_AccessPoint* pAP);
++void wld_ap_peerIsolation_loadFromDm(T_AccessPoint* pAP);
++swl_rc_ne wld_ap_peerIsolation_syncAll(T_AccessPoint* pAP);
++void wld_ap_peerIsolation_staConnected(T_AccessPoint* pAP, T_AssociatedDevice* pAD);
+ void wld_apMacFilter_getBanList(T_AccessPoint* pAP, wld_banlist_t* banlist, bool includePf);
+ void wld_apMacFilter_setAddressList_pwf(void* priv, amxd_object_t* object, amxd_param_t* param, const amxc_var_t* const newValue);
+ swl_rc_ne wld_ap_getLastAssocReq(T_AccessPoint* pAP, const char* macStation, wld_vap_assocTableStruct_t** data);
+diff --git a/include/wld/wld_hostapd_ap_api.h b/include/wld/wld_hostapd_ap_api.h
+index 768c9b2..ea0e555 100644
+--- a/include/wld/wld_hostapd_ap_api.h
++++ b/include/wld/wld_hostapd_ap_api.h
+@@ -132,6 +132,10 @@ wld_secDmn_action_rc_ne wld_ap_hostapd_setBhSsid(T_AccessPoint* pAP, const char*
+ swl_rc_ne wld_ap_hostapd_kickStation(T_AccessPoint* pAP, swl_macBin_t* mac, swl_IEEE80211deauthReason_ne reason);
+ swl_rc_ne wld_ap_hostapd_cleanStation(T_AccessPoint* pAP, swl_macBin_t* mac);
+ swl_rc_ne wld_ap_hostapd_deauthAllStations(T_AccessPoint* pAP);
++swl_rc_ne wld_ap_hostapd_addIsolatedStation(T_AccessPoint* pAP, const swl_macBin_t* mac);
++swl_rc_ne wld_ap_hostapd_delIsolatedStation(T_AccessPoint* pAP, const swl_macBin_t* mac);
++swl_rc_ne wld_ap_hostapd_setStationIsolated(T_AccessPoint* pAP, const swl_macBin_t* mac, bool isolated);
++swl_rc_ne wld_ap_hostapd_getIsolatedStationList(T_AccessPoint* pAP, swl_macBin_t* list, size_t maxEntries, size_t* pNum);
+ swl_rc_ne wld_ap_hostapd_disassocStation(T_AccessPoint* pAP, swl_macBin_t* mac, swl_IEEE80211deauthReason_ne reason);
+ swl_rc_ne wld_ap_hostapd_deauthKnownStations(T_AccessPoint* pAP);
+ swl_rc_ne wld_ap_hostapd_transferStation(T_AccessPoint* pAP, wld_transferStaArgs_t* params);
+diff --git a/include_priv/Plugin/wifiGen_vap.h b/include_priv/Plugin/wifiGen_vap.h
+index f735f4b..9b18ae5 100644
+--- a/include_priv/Plugin/wifiGen_vap.h
++++ b/include_priv/Plugin/wifiGen_vap.h
+@@ -88,6 +88,8 @@ int wifiGen_vap_wps_enable(T_AccessPoint* pAP, int enable, int set);
+ int wifiGen_vap_wps_labelPin(T_AccessPoint* pAP, int set);
+ int wifiGen_vap_kick_sta(T_AccessPoint* pAP, char* buf, int bufsize, int set);
+ swl_rc_ne wifiGen_vap_disassoc_sta_reason(T_AccessPoint* pAP, swl_macBin_t* staMac, int reason);
++swl_rc_ne wifiGen_vap_isolated_sta_sync(T_AccessPoint* pAP, const swl_macBin_t* staMac, bool isolated);
++swl_rc_ne wifiGen_vap_set_sta_isolated(T_AccessPoint* pAP, const swl_macBin_t* staMac, bool isolated);
+ 
+ /**
+  * Advertise TID-to-Link mapping configuration for VAP
+diff --git a/odl/wld_accesspoint.odl b/odl/wld_accesspoint.odl
+index 11cee8c..bc90dbd 100644
+--- a/odl/wld_accesspoint.odl
++++ b/odl/wld_accesspoint.odl
+@@ -1186,6 +1186,49 @@ define rrm_t{
+ 			}
+ 		}
+ 
++		/** Per-station peer isolation: the stations listed in Entry can not exchange frames with the other
++		 *  stations of this access point. The list is applied before or after the station association,
++		 *  through the hostapd isolated stations commands (hostapd_cli add_isolated_sta / del_isolated_sta /
++		 *  show_isolated_sta) and the hostapd configuration (isolated_sta_list).
++		 *  The access point wide IsolationEnable isolates all stations, independently of this list.
++		 *  @version 11.1
++		 */
++		%persistent object PeerIsolation {
++			on event "*" call wld_apPeerIsolation_setConf_ocf;
++
++			/** When false, the entries are kept but not applied. */
++			%persistent bool Enable = true;
++
++			/** List of the stations to isolate. */
++			%persistent object Entry[] {
++				counted with EntryNumberOfEntries;
++				on action destroy call wld_ap_deletePeerIsolationEntry_odf;
++				on event "*" call wld_apPeerIsolationEntry_setConf_ocf;
++
++				/** The MAC-address of the station to isolate (the MLD address for an MLO station). */
++				%persistent string MACAddress {
++					on action validate call is_valid_macaddr;
++					on action validate call wld_ap_validatePeerIsolationMac_pvf;
++				}
++			}
++
++			/**
++			 * <b>addEntry</b>
++			 * @param mac (format xx:xx:xx:xx:xx:xx)
++			 * <p> Isolate a station, whether it is already associated or not. This does not require a commit() to become active.</p>
++			 * @version 11.1
++			 */
++			void addEntry(%in %mandatory string mac);
++
++			/**
++			 * <b>delEntry</b>
++			 * @param mac (format xx:xx:xx:xx:xx:xx)
++			 * <p> Stop isolating a station. This does not require a commit() to become active.</p>
++			 * @version 11.1
++			 */
++			void delEntry(%in %mandatory string mac);
++		}
++
+ 		/** This object contains parameters related to MAC-address based filtering for this access point.  */
+ 		%persistent object MACFiltering {
+ 			
+diff --git a/src/ApMgt/wld_ap_peerIsolation.c b/src/ApMgt/wld_ap_peerIsolation.c
+new file mode 100644
+index 0000000..3aac060
+--- /dev/null
++++ b/src/ApMgt/wld_ap_peerIsolation.c
+@@ -0,0 +1,414 @@
++/* Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++ * SPDX-License-Identifier: ISC
++ */
++#define _GNU_SOURCE
++
++/*
++ * Per-station peer isolation, handled the same way as hostapd_cli does:
++ *   add_isolated_sta / del_isolated_sta / show_isolated_sta (+ set_sta_isolated for an associated station).
++ *
++ * The data model (WiFi.AccessPoint.{i}.PeerIsolation) is the source of truth.
++ * pAP->peerIsolationList mirrors it, and is pushed to hostapd (isolated_sta_list)
++ * either through the config file (at hostapd start) or, at runtime, with the
++ * hostapd ctrl commands, which apply to associated and not yet associated stations alike.
++ */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <debug/sahtrace.h>
++
++#include "wld.h"
++#include "wld_util.h"
++#include "wld_accesspoint.h"
++#include "wld_assocdev.h"
++#include "wld_hostapd_ap_api.h"
++#include "swl/swl_assert.h"
++#include "swl/swl_string.h"
++
++#define ME "peerIso"
++
++/**
++ * @brief check whether a station mac is in the peer isolation list of the accesspoint
++ *
++ * @param pAP accesspoint context
++ * @param pMac mac address of the station
++ * @return true when the mac is listed. Otherwise false.
++ */
++static bool s_isInPeerIsolationList(T_AccessPoint* pAP, const swl_macBin_t* pMac) {
++    for(uint32_t i = 0; i < pAP->peerIsolationCount; i++) {
++        if(SWL_MAC_BIN_MATCHES(&pAP->peerIsolationList[i], pMac)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/**
++ * @brief rebuild pAP->peerIsolationEnable and pAP->peerIsolationList from the data model
++ * The data model objects may not exist yet (AP being created), or entries may be restored later (persistent entries).
++ * The list is then reloaded when the hostapd config is written, and when hostapd becomes ready.
++ *
++ * @param pAP accesspoint context
++ * @param exclEntry entry to ignore (entry being destroyed), or NULL
++ */
++static void s_loadFromDm(T_AccessPoint* pAP, const amxd_object_t* exclEntry) {
++    ASSERTS_NOT_NULL(pAP, , ME, "NULL");
++    pAP->peerIsolationEnable = true;
++    pAP->peerIsolationCount = 0;
++    ASSERTS_NOT_NULL(pAP->pBus, , ME, "NULL");
++    amxd_object_t* isoObj = amxd_object_get(pAP->pBus, "PeerIsolation");
++    ASSERTS_NOT_NULL(isoObj, , ME, "NULL");
++    pAP->peerIsolationEnable = amxd_object_get_bool(isoObj, "Enable", NULL);
++    amxd_object_t* tmplObj = amxd_object_get(isoObj, "Entry");
++    ASSERTS_NOT_NULL(tmplObj, , ME, "NULL");
++    amxd_object_for_each(instance, it, tmplObj) {
++        amxd_object_t* entry = amxc_container_of(it, amxd_object_t, it);
++        if(entry == exclEntry) {
++            continue;
++        }
++        char* macStr = amxd_object_get_cstring_t(entry, "MACAddress", NULL);
++        swl_macBin_t mac;
++        if(!swl_str_isEmpty(macStr) && swl_typeMacBin_fromChar(&mac, macStr) &&
++           !s_isInPeerIsolationList(pAP, &mac) && (pAP->peerIsolationCount < WLD_PEER_ISOLATION_MAX_ENTRIES)) {
++            pAP->peerIsolationList[pAP->peerIsolationCount++] = mac;
++        }
++        free(macStr);
++    }
++}
++
++/**
++ * @brief reload the peer isolation enable and list of the accesspoint from the data model
++ *
++ * @param pAP accesspoint context
++ */
++void wld_ap_peerIsolation_loadFromDm(T_AccessPoint* pAP) {
++    s_loadFromDm(pAP, NULL);
++}
++
++/**
++ * @brief load the peer isolation context (enable and list) of a new accesspoint
++ * The PeerIsolation data model object is spawned with the accesspoint.
++ *
++ * @param pAP accesspoint context
++ */
++void wld_ap_peerIsolation_init(T_AccessPoint* pAP) {
++    ASSERTS_NOT_NULL(pAP, , ME, "NULL");
++    wld_ap_peerIsolation_loadFromDm(pAP);
++}
++
++/**
++ * @brief push the isolation list to hostapd: add the missing entries, delete the extra ones
++ * When hostapd is not ready, nothing is sent: the list is then applied through the config file.
++ *
++ * @param pAP accesspoint context
++ * @return SWL_RC_OK when hostapd list matches the data model list
++ *         SWL_RC_INVALID_STATE when hostapd is not ready
++ *         SWL_RC_NOT_IMPLEMENTED when the vendor plugin does not support the feature
++ *         Otherwise an error code
++ */
++static swl_rc_ne s_syncToHostapd(T_AccessPoint* pAP) {
++    ASSERTS_NOT_NULL(pAP, SWL_RC_INVALID_PARAM, ME, "NULL");
++    ASSERTS_NOT_NULL(pAP->pFA, SWL_RC_INVALID_PARAM, ME, "NULL");
++    ASSERTS_NOT_NULL(pAP->pFA->mfn_wvap_isolated_sta_sync, SWL_RC_NOT_IMPLEMENTED, ME, "NULL");
++    ASSERTS_TRUE(wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface), SWL_RC_INVALID_STATE, ME, "%s: wpaCtrl disconnected", pAP->alias);
++
++    swl_macBin_t cur[WLD_PEER_ISOLATION_MAX_ENTRIES];
++    size_t nCur = 0;
++    swl_rc_ne rc = wld_ap_hostapd_getIsolatedStationList(pAP, cur, WLD_PEER_ISOLATION_MAX_ENTRIES, &nCur);
++    ASSERTS_TRUE(rc == SWL_RC_OK, rc, ME, "%s: can not read hostapd isolated sta list (%d)", pAP->alias, rc);
++
++    swl_rc_ne result = SWL_RC_OK;
++    //delete the stations that are not (or no more) wanted
++    for(size_t i = 0; i < nCur; i++) {
++        bool wanted = pAP->peerIsolationEnable && s_isInPeerIsolationList(pAP, &cur[i]);
++        if(wanted) {
++            continue;
++        }
++        rc = pAP->pFA->mfn_wvap_isolated_sta_sync(pAP, &cur[i], false);
++        if(rc <= SWL_RC_ERROR) {
++            result = rc;
++        }
++    }
++    //add the missing ones
++    for(uint32_t i = 0; pAP->peerIsolationEnable && (i < pAP->peerIsolationCount); i++) {
++        bool found = false;
++        for(size_t j = 0; j < nCur; j++) {
++            if(SWL_MAC_BIN_MATCHES(&pAP->peerIsolationList[i], &cur[j])) {
++                found = true;
++                break;
++            }
++        }
++        if(found) {
++            continue;
++        }
++        rc = pAP->pFA->mfn_wvap_isolated_sta_sync(pAP, &pAP->peerIsolationList[i], true);
++        if(rc <= SWL_RC_ERROR) {
++            result = rc;
++        }
++    }
++    return result;
++}
++
++/**
++ * @brief re-read the data model list and reconcile hostapd with it
++ * Called on any data model change, and when hostapd becomes ready (e.g. after a restart).
++ *
++ * @param pAP accesspoint context
++ * @return same return codes as s_syncToHostapd
++ */
++swl_rc_ne wld_ap_peerIsolation_syncAll(T_AccessPoint* pAP) {
++    ASSERTS_NOT_NULL(pAP, SWL_RC_INVALID_PARAM, ME, "NULL");
++    wld_ap_peerIsolation_loadFromDm(pAP);
++    return s_syncToHostapd(pAP);
++}
++
++/**
++ * @brief isolate a listed station once it is connected
++ * hostapd add_isolated_sta does nothing when the mac is already in its list (e.g. from the config file),
++ * and the kernel may not apply the isolation when the station entry is created.
++ * So the runtime isolation (hostapd_cli set_sta_isolated) is forced for a listed station.
++ *
++ * @param pAP accesspoint to which the station is connected
++ * @param pAD associated device context of the station
++ */
++void wld_ap_peerIsolation_staConnected(T_AccessPoint* pAP, T_AssociatedDevice* pAD) {
++    ASSERTS_NOT_NULL(pAP, , ME, "NULL");
++    ASSERTS_NOT_NULL(pAD, , ME, "NULL");
++    ASSERTS_NOT_NULL(pAP->pFA, , ME, "NULL");
++    ASSERTS_NOT_NULL(pAP->pFA->mfn_wvap_set_sta_isolated, , ME, "NULL");
++    ASSERTS_TRUE(pAP->peerIsolationEnable && s_isInPeerIsolationList(pAP, (swl_macBin_t*) pAD->MACAddress), , ME, "not listed");
++    pAP->pFA->mfn_wvap_set_sta_isolated(pAP, (swl_macBin_t*) pAD->MACAddress, true);
++}
++
++/**
++ * @brief PeerIsolation object changed (Enable): reconcile hostapd with the data model
++ */
++static void s_setPeerIsolation_ocf(void* priv _UNUSED, amxd_object_t* object, const amxc_var_t* const newParamValues _UNUSED) {
++    T_AccessPoint* pAP = wld_ap_fromObj(amxd_object_get_parent(object));
++    ASSERTS_NOT_NULL(pAP, , ME, "NULL");
++    wld_ap_peerIsolation_syncAll(pAP);
++}
++
++SWLA_DM_HDLRS(sApPeerIsolationDmHdlrs, ARR(), .objChangedCb = s_setPeerIsolation_ocf, );
++
++/**
++ * @brief ODL event handler of the PeerIsolation object
++ */
++void _wld_apPeerIsolation_setConf_ocf(const char* const sig_name,
++                                      const amxc_var_t* const data,
++                                      void* const priv) {
++    swla_dm_procObjEvtOfLocalDm(&sApPeerIsolationDmHdlrs, sig_name, data, priv);
++}
++
++/**
++ * @brief get the accesspoint owning a PeerIsolation entry
++ */
++static T_AccessPoint* s_getEntryAp(amxd_object_t* entry) {
++    //Entry.{i} -> Entry -> PeerIsolation -> AccessPoint.{i}
++    amxd_object_t* isoObj = amxd_object_get_parent(amxd_object_get_parent(entry));
++    ASSERTS_NOT_NULL(isoObj, NULL, ME, "NULL");
++    return wld_ap_fromObj(amxd_object_get_parent(isoObj));
++}
++
++/**
++ * @brief reconcile hostapd with the data model, after an entry change
++ */
++static void s_syncEntryAp(amxd_object_t* entry) {
++    T_AccessPoint* pAP = s_getEntryAp(entry);
++    ASSERTS_NOT_NULL(pAP, , ME, "NULL");
++    wld_ap_peerIsolation_syncAll(pAP);
++}
++
++/**
++ * @brief PeerIsolation entry added: reconcile hostapd
++ */
++static void s_addPeerIsolationEntry_oaf(void* priv _UNUSED, amxd_object_t* object, const amxc_var_t* const initialParamValues _UNUSED) {
++    s_syncEntryAp(object);
++}
++
++/**
++ * @brief PeerIsolation entry MACAddress written: reconcile hostapd
++ */
++static void s_setPeerIsolationEntry_pwf(void* priv _UNUSED,
++                                        amxd_object_t* object,
++                                        amxd_param_t* param _UNUSED,
++                                        const amxc_var_t* const newValue _UNUSED) {
++    s_syncEntryAp(object);
++}
++
++SWLA_DM_HDLRS(sApPeerIsolationEntryDmHdlrs,
++              ARR(SWLA_DM_PARAM_HDLR("MACAddress", s_setPeerIsolationEntry_pwf)),
++              .instAddedCb = s_addPeerIsolationEntry_oaf, );
++
++/**
++ * @brief ODL event handler of the PeerIsolation entries
++ */
++void _wld_apPeerIsolationEntry_setConf_ocf(const char* const sig_name,
++                                           const amxc_var_t* const data,
++                                           void* const priv) {
++    swla_dm_procObjEvtOfLocalDm(&sApPeerIsolationEntryDmHdlrs, sig_name, data, priv);
++}
++
++/**
++ * @brief ODL destroy action of a PeerIsolation entry: remove the station from hostapd list
++ */
++amxd_status_t _wld_ap_deletePeerIsolationEntry_odf(amxd_object_t* object,
++                                                   amxd_param_t* param,
++                                                   amxd_action_t reason,
++                                                   const amxc_var_t* const args,
++                                                   amxc_var_t* const retval,
++                                                   void* priv) {
++    T_AccessPoint* pAP = (amxd_object_get_type(object) == amxd_object_instance) ? s_getEntryAp(object) : NULL;
++    amxd_status_t status = amxd_action_object_destroy(object, param, reason, args, retval, priv);
++    ASSERT_EQUALS(status, amxd_status_ok, status, ME, "Fail to destroy object st:%d", status);
++    ASSERTS_NOT_NULL(pAP, status, ME, "no AP");
++    //the default destroy action does not detach the entry: it is freed once this handler returns
++    //so reload the list without it, then reconcile hostapd (del_isolated_sta)
++    s_loadFromDm(pAP, object);
++    swl_rc_ne rc = s_syncToHostapd(pAP);
++    if(rc == SWL_RC_ERROR) {
++        SAH_TRACEZ_WARNING(ME, "%s: hostapd isolated sta list not updated (%d)", pAP->alias, rc);
++    }
++    return status;
++}
++
++/**
++ * @brief find the entry holding a station mac
++ *
++ * @param tmplObj Entry template object
++ * @param macStr station mac address
++ * @param optExclObj entry to ignore, or NULL
++ * @param pCount optional output: number of non empty entries
++ * @return the matching entry, or NULL
++ */
++static amxd_object_t* s_findPeerIsolationEntry(amxd_object_t* tmplObj, const char* macStr, amxd_object_t* optExclObj, size_t* pCount) {
++    amxd_object_for_each(instance, it, tmplObj) {
++        amxd_object_t* entry = amxc_container_of(it, amxd_object_t, it);
++        char* entryStr = amxd_object_get_cstring_t(entry, "MACAddress", NULL);
++        if(pCount != NULL) {
++            *pCount += (!swl_str_isEmpty(entryStr));
++        }
++        bool match = (entry != optExclObj) && !swl_str_isEmpty(entryStr) && SWL_MAC_CHAR_MATCHES(entryStr, macStr);
++        free(entryStr);
++        if(match) {
++            return entry;
++        }
++    }
++    return NULL;
++}
++
++/**
++ * @brief ODL validator of an entry MACAddress: valid station mac, no duplicate, max entries
++ */
++amxd_status_t _wld_ap_validatePeerIsolationMac_pvf(amxd_object_t* object,
++                                                   amxd_param_t* param,
++                                                   amxd_action_t reason _UNUSED,
++                                                   const amxc_var_t* const args,
++                                                   amxc_var_t* const retval _UNUSED,
++                                                   void* priv _UNUSED) {
++    ASSERTS_FALSE(amxc_var_is_null(args), amxd_status_invalid_value, ME, "invalid");
++    ASSERTS_EQUALS(amxd_object_get_type(object), amxd_object_instance, amxd_status_ok, ME, "obj is not instance");
++    const char* currMacStr = amxc_var_constcast(cstring_t, &param->value);
++    const char* newMacStr = amxc_var_constcast(cstring_t, args);
++    if(swl_str_isEmpty(newMacStr) || SWL_MAC_CHAR_MATCHES(newMacStr, currMacStr)) {
++        return amxd_status_ok;
++    }
++    swl_macChar_t macChar;
++    ASSERT_TRUE(swl_typeMacChar_fromChar(&macChar, newMacStr) && swl_mac_charIsValidStaMac(&macChar),
++                amxd_status_invalid_value, ME, "invalid sta mac (%s)", newMacStr);
++    size_t count = 0;
++    ASSERT_NULL(s_findPeerIsolationEntry(amxd_object_get_parent(object), newMacStr, object, &count),
++                amxd_status_invalid_value, ME, "mac (%s) already listed", newMacStr);
++    ASSERT_FALSE((count >= WLD_PEER_ISOLATION_MAX_ENTRIES) && swl_str_isEmpty(currMacStr),
++                 amxd_status_invalid_value, ME, "max entries reached (%zu)", count);
++    return amxd_status_ok;
++}
++
++/**
++ * @brief make sure hostapd isolates a listed station (add_isolated_sta is idempotent)
++ *
++ * @param pAP accesspoint context
++ * @param mac mac address of the station
++ * @return SWL_RC_OK when the station is isolated, or when the isolation is disabled
++ *         SWL_RC_INVALID_STATE when hostapd is not ready: the station is isolated once hostapd is ready
++ *         SWL_RC_NOT_IMPLEMENTED when the vendor plugin or hostapd does not support the feature
++ *         Otherwise an error code
++ */
++static swl_rc_ne s_applyStation(T_AccessPoint* pAP, const swl_macBin_t* mac) {
++    ASSERTS_TRUE(pAP->peerIsolationEnable, SWL_RC_OK, ME, "disabled");
++    ASSERTS_NOT_NULL(pAP->pFA, SWL_RC_INVALID_PARAM, ME, "NULL");
++    ASSERTS_NOT_NULL(pAP->pFA->mfn_wvap_isolated_sta_sync, SWL_RC_NOT_IMPLEMENTED, ME, "NULL");
++    return pAP->pFA->mfn_wvap_isolated_sta_sync(pAP, mac, true);
++}
++
++/**
++ * @brief PeerIsolation.addEntry(mac): same as hostapd_cli add_isolated_sta <mac>
++ * The entry is removed again when hostapd refuses the station, or does not support the feature.
++ *
++ * @param obj PeerIsolation object of the accesspoint
++ * @param args input arguments: mac
++ * @return amxd_status_ok when the station is isolated (or already listed). Otherwise an error status.
++ */
++amxd_status_t _PeerIsolation_addEntry(amxd_object_t* obj,
++                                      amxd_function_t* func _UNUSED,
++                                      amxc_var_t* args,
++                                      amxc_var_t* ret _UNUSED) {
++    T_AccessPoint* pAP = wld_ap_fromObj(amxd_object_get_parent(obj));
++    ASSERT_NOT_NULL(pAP, amxd_status_unknown_error, ME, "NULL");
++    const char* macStr = GET_CHAR(args, "mac");
++    swl_macChar_t macChar;
++    ASSERT_TRUE(swl_typeMacChar_fromChar(&macChar, macStr) && swl_mac_charIsValidStaMac(&macChar),
++                amxd_status_invalid_value, ME, "%s: invalid sta mac (%s)", pAP->alias, macStr);
++
++    amxd_object_t* tmplObj = amxd_object_get(obj, "Entry");
++    ASSERT_NOT_NULL(tmplObj, amxd_status_unknown_error, ME, "NULL");
++    ASSERTS_NULL(s_findPeerIsolationEntry(tmplObj, macStr, NULL, NULL), amxd_status_ok, ME, "already listed");
++    amxd_trans_t trans;
++    ASSERT_TRANSACTION_INIT(tmplObj, &trans, amxd_status_unknown_error, ME, "%s: trans init failure", pAP->alias);
++    //reuse the lowest free index, so the entries start again at 1 once the list is empty
++    amxd_trans_add_inst(&trans, swla_object_getFirstAvailableIndex(tmplObj), NULL);
++    amxd_trans_set_value(cstring_t, &trans, "MACAddress", macStr);
++    ASSERT_TRANSACTION_LOCAL_DM_END(&trans, amxd_status_invalid_value, ME, "%s: trans apply failure", pAP->alias);
++
++    //the data model handlers already pushed the list: check that hostapd accepted this station
++    //(only this one: a failure on another station must not remove the new entry)
++    swl_macBin_t mac;
++    swl_typeMacBin_fromChar(&mac, macStr);
++    swl_rc_ne rc = s_applyStation(pAP, &mac);
++    if((rc < SWL_RC_OK) && (rc != SWL_RC_INVALID_STATE)) {
++        amxd_object_t* entry = s_findPeerIsolationEntry(tmplObj, macStr, NULL, NULL);
++        SAH_TRACEZ_ERROR(ME, "%s: can not isolate %s (%d): remove entry", pAP->alias, macStr, rc);
++        if(entry != NULL) {
++            swl_object_delInstWithTransOnLocalDm(entry);
++        }
++        return amxd_status_unknown_error;
++    }
++    return amxd_status_ok;
++}
++
++/**
++ * @brief PeerIsolation.delEntry(mac): same as hostapd_cli del_isolated_sta <mac>
++ *
++ * @param obj PeerIsolation object of the accesspoint
++ * @param args input arguments: mac
++ * @return amxd_status_ok when the station is not isolated anymore (or was not listed). Otherwise an error status.
++ *         The entry is deleted from the data model in any case: the hostapd removal is retried at the next change.
++ */
++amxd_status_t _PeerIsolation_delEntry(amxd_object_t* obj,
++                                      amxd_function_t* func _UNUSED,
++                                      amxc_var_t* args,
++                                      amxc_var_t* ret _UNUSED) {
++    T_AccessPoint* pAP = wld_ap_fromObj(amxd_object_get_parent(obj));
++    ASSERT_NOT_NULL(pAP, amxd_status_unknown_error, ME, "NULL");
++    const char* macStr = GET_CHAR(args, "mac");
++    swl_macBin_t mac;
++    ASSERT_TRUE(swl_typeMacBin_fromChar(&mac, macStr), amxd_status_invalid_value, ME, "%s: invalid mac (%s)", pAP->alias, macStr);
++    amxd_object_t* entry = s_findPeerIsolationEntry(amxd_object_get(obj, "Entry"), macStr, NULL, NULL);
++    ASSERTI_NOT_NULL(entry, amxd_status_ok, ME, "%s: %s not listed", pAP->alias, macStr);
++    amxd_status_t status = swl_object_delInstWithTransOnLocalDm(entry);
++    ASSERT_EQUALS(status, amxd_status_ok, status, ME, "%s: fail to delete %s (%d)", pAP->alias, macStr, status);
++    //the destroy handler already removed the station from hostapd: check it (this also retries a failed removal)
++    swl_rc_ne rc = wld_ap_peerIsolation_syncAll(pAP);
++    ASSERT_FALSE(rc == SWL_RC_ERROR, amxd_status_unknown_error, ME, "%s: hostapd still isolates %s", pAP->alias, macStr);
++    return status;
++}
+diff --git a/src/Plugin/wifiGen.c b/src/Plugin/wifiGen.c
+index e48c3f2..bca87a8 100644
+--- a/src/Plugin/wifiGen.c
++++ b/src/Plugin/wifiGen.c
+@@ -176,6 +176,8 @@ bool wifiGen_init() {
+     fta.mfn_wvap_kick_sta = wifiGen_vap_kick_sta;
+     fta.mfn_wvap_kick_sta_reason = wifiGen_vap_kick_sta_reason;
+     fta.mfn_wvap_disassoc_sta_reason = wifiGen_vap_disassoc_sta_reason;
++    fta.mfn_wvap_isolated_sta_sync = wifiGen_vap_isolated_sta_sync;
++    fta.mfn_wvap_set_sta_isolated = wifiGen_vap_set_sta_isolated;
+     fta.mfn_wvap_clean_sta = wifiGen_vap_clean_sta;
+     fta.mfn_wvap_ttlm_config = wifiGen_vap_ttlm_config;
+     fta.mfn_wvap_enable_scs = wifiGen_vap_enableScs;
+diff --git a/src/Plugin/wifiGen_eventHandlers.c b/src/Plugin/wifiGen_eventHandlers.c
+index 847ae4f..2229726 100644
+--- a/src/Plugin/wifiGen_eventHandlers.c
++++ b/src/Plugin/wifiGen_eventHandlers.c
+@@ -2042,6 +2042,7 @@ static void s_apStationConnectedEvt(void* pRef, char* ifName, swl_macBin_t* macA
+         wld_ad_add_connection_success(pAP, pAD);
+         /* pAD->object is now created by wld_vap_sync_device inside add_connection_success */
+         s_syncStaAssocInfo(pAP, pAD);
++        wld_ap_peerIsolation_staConnected(pAP, pAD);
+     }
+ }
+ 
+diff --git a/src/Plugin/wifiGen_fsm.c b/src/Plugin/wifiGen_fsm.c
+index 82b1cd6..9c9ae6d 100644
+--- a/src/Plugin/wifiGen_fsm.c
++++ b/src/Plugin/wifiGen_fsm.c
+@@ -2434,6 +2434,7 @@ static bool s_doSetMfList(T_AccessPoint* pAP, T_Radio* pRad _UNUSED) {
+     ASSERTI_TRUE(wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface), true, ME, "%s: wpaCtrl disconnected", pAP->alias);
+     SAH_TRACEZ_INFO(ME, "%s: sync ACL", pAP->alias);
+     wld_ap_hostapd_setMacFilteringList(pAP);
++    wld_ap_peerIsolation_syncAll(pAP);
+     return true;
+ }
+ 
+diff --git a/src/Plugin/wifiGen_vap.c b/src/Plugin/wifiGen_vap.c
+index e801719..0af677e 100644
+--- a/src/Plugin/wifiGen_vap.c
++++ b/src/Plugin/wifiGen_vap.c
+@@ -782,6 +782,51 @@ swl_rc_ne wifiGen_vap_disassoc_sta_reason(T_AccessPoint* pAP, swl_macBin_t* staM
+     return wld_ap_hostapd_disassocStation(pAP, staMac, reason);
+ }
+ 
++/**
++ * @brief add/remove a station in the bss isolation list (connected or not yet connected station)
++ * Same as hostapd_cli add_isolated_sta / del_isolated_sta.
++ * hostapd ADD_ISOLATED_STA only isolates an associated station in the driver (it does not update its own
++ * station flag), and DEL_ISOLATED_STA does not clear it. So for an associated station,
++ * set_sta_isolated is also sent (after the add, before the del).
++ *
++ * @param pAP accesspoint context
++ * @param staMac mac address of the station
++ * @param isolated true to add the station to the list, false to remove it
++ * @return SWL_RC_OK when hostapd executed the command. Otherwise an error code.
++ */
++swl_rc_ne wifiGen_vap_isolated_sta_sync(T_AccessPoint* pAP, const swl_macBin_t* staMac, bool isolated) {
++    ASSERT_NOT_NULL(pAP, SWL_RC_INVALID_PARAM, ME, "NULL");
++    ASSERT_NOT_NULL(staMac, SWL_RC_INVALID_PARAM, ME, "NULL");
++    bool isAssoc = (wld_vap_find_asociatedDevice(pAP, (swl_macBin_t*) staMac) != NULL);
++    if(!isolated) {
++        if(isAssoc) {
++            //best effort: the station may have just left
++            wld_ap_hostapd_setStationIsolated(pAP, staMac, false);
++        }
++        return wld_ap_hostapd_delIsolatedStation(pAP, staMac);
++    }
++    swl_rc_ne rc = wld_ap_hostapd_addIsolatedStation(pAP, staMac);
++    if((rc >= SWL_RC_OK) && isAssoc) {
++        //best effort: the mac is already in the hostapd list and will be isolated at next association
++        wld_ap_hostapd_setStationIsolated(pAP, staMac, true);
++    }
++    return rc;
++}
++
++/**
++ * @brief isolate/un-isolate an associated station (hostapd_cli set_sta_isolated)
++ *
++ * @param pAP accesspoint context
++ * @param staMac mac address of the associated station
++ * @param isolated true to isolate the station, false to un-isolate it
++ * @return SWL_RC_OK when hostapd executed the command. Otherwise an error code.
++ */
++swl_rc_ne wifiGen_vap_set_sta_isolated(T_AccessPoint* pAP, const swl_macBin_t* staMac, bool isolated) {
++    ASSERT_NOT_NULL(pAP, SWL_RC_INVALID_PARAM, ME, "NULL");
++    ASSERT_NOT_NULL(staMac, SWL_RC_INVALID_PARAM, ME, "NULL");
++    return wld_ap_hostapd_setStationIsolated(pAP, staMac, isolated);
++}
++
+ swl_rc_ne wifiGen_vap_ttlm_config(T_AccessPoint* pAP, wld_tidLinkMap_m linkMap, wld_tidLinkMapConfig_t* tidLinkMapConfig, int set) {
+     ASSERT_NOT_NULL(pAP, SWL_RC_INVALID_PARAM, ME, "NULL");
+     T_SSID* pSSID = pAP->pSSID;
+diff --git a/src/nl80211/wld_hostapd_ap_api.c b/src/nl80211/wld_hostapd_ap_api.c
+index 2e62e73..879015e 100644
+--- a/src/nl80211/wld_hostapd_ap_api.c
++++ b/src/nl80211/wld_hostapd_ap_api.c
+@@ -1202,6 +1202,115 @@ static swl_rc_ne s_clearAcl(T_AccessPoint* pAP, bool useAcceptAcl) {
+     return s_opEntryAcl(pAP, NULL, (useAcceptAcl ? "ACCEPT_ACL" : "DENY_ACL"), "CLEAR");
+ }
+ 
++/**
++ * @brief send an isolated station command to hostapd (ADD_ISOLATED_STA, DEL_ISOLATED_STA, SET_STA_ISOLATED)
++ *
++ * @param pAP accesspoint context
++ * @param cmd hostapd command name
++ * @param mac mac address of the station
++ * @param val optional command value (0 or 1), or negative when the command has no value
++ * @return SWL_RC_OK when hostapd replies OK
++ *         SWL_RC_NOT_IMPLEMENTED when the command is unknown to hostapd
++ *         SWL_RC_INVALID_STATE when the hostapd ctrl interface is not ready
++ *         Otherwise SWL_RC_ERROR
++ */
++static swl_rc_ne s_sendIsolatedStaCmd(T_AccessPoint* pAP, const char* cmd, const swl_macBin_t* mac, int val) {
++    ASSERTS_NOT_NULL(pAP, SWL_RC_INVALID_PARAM, ME, "NULL");
++    ASSERTS_NOT_NULL(mac, SWL_RC_INVALID_PARAM, ME, "NULL");
++    ASSERTS_TRUE(wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface), SWL_RC_INVALID_STATE, ME, "%s: wpaCtrl disconnected", pAP->alias);
++    char reply[64] = {0};
++    swl_rc_ne rc;
++    if(val < 0) {
++        rc = wld_wpaCtrl_sendCmdFmtGetResponse(pAP->wpaCtrlInterface, reply, sizeof(reply),
++                                               "%s " MAC_PRINT_FMT, cmd, MAC_PRINT_ARG(mac->bMac));
++    } else {
++        rc = wld_wpaCtrl_sendCmdFmtGetResponse(pAP->wpaCtrlInterface, reply, sizeof(reply),
++                                               "%s " MAC_PRINT_FMT " %d", cmd, MAC_PRINT_ARG(mac->bMac), val);
++    }
++    ASSERTI_TRUE(rc >= SWL_RC_OK, SWL_RC_ERROR, ME, "%s: %s " MAC_PRINT_FMT " failed", pAP->alias, cmd, MAC_PRINT_ARG(mac->bMac));
++    if(swl_str_startsWith(reply, "UNKNOWN COMMAND")) {
++        return SWL_RC_NOT_IMPLEMENTED;
++    }
++    ASSERTI_TRUE(swl_str_startsWith(reply, "OK"), SWL_RC_ERROR, ME,
++                 "%s: %s " MAC_PRINT_FMT " refused (%s)", pAP->alias, cmd, MAC_PRINT_ARG(mac->bMac), reply);
++    return SWL_RC_OK;
++}
++
++/**
++ * @brief add a station to the isolated stations list of the bss (hostapd_cli add_isolated_sta)
++ * The station is isolated immediately if already associated, otherwise at its next association.
++ *
++ * @param pAP accesspoint context
++ * @param mac mac address of the station
++ * @return SWL_RC_OK when the ADD_ISOLATED_STA cmd is executed successfully. Otherwise an error code (see s_sendIsolatedStaCmd).
++ */
++swl_rc_ne wld_ap_hostapd_addIsolatedStation(T_AccessPoint* pAP, const swl_macBin_t* mac) {
++    return s_sendIsolatedStaCmd(pAP, "ADD_ISOLATED_STA", mac, -1);
++}
++
++/**
++ * @brief remove a station from the isolated stations list of the bss (hostapd_cli del_isolated_sta)
++ *
++ * @param pAP accesspoint context
++ * @param mac mac address of the station
++ * @return SWL_RC_OK when the DEL_ISOLATED_STA cmd is executed successfully. Otherwise an error code (see s_sendIsolatedStaCmd).
++ */
++swl_rc_ne wld_ap_hostapd_delIsolatedStation(T_AccessPoint* pAP, const swl_macBin_t* mac) {
++    return s_sendIsolatedStaCmd(pAP, "DEL_ISOLATED_STA", mac, -1);
++}
++
++/**
++ * @brief isolate/un-isolate an associated station, without changing the isolated stations list (hostapd_cli set_sta_isolated)
++ *
++ * @param pAP accesspoint context
++ * @param mac mac address of the associated station
++ * @param isolated true to isolate the station, false to un-isolate it
++ * @return SWL_RC_OK when the SET_STA_ISOLATED cmd is executed successfully. Otherwise an error code (see s_sendIsolatedStaCmd).
++ */
++swl_rc_ne wld_ap_hostapd_setStationIsolated(T_AccessPoint* pAP, const swl_macBin_t* mac, bool isolated) {
++    return s_sendIsolatedStaCmd(pAP, "SET_STA_ISOLATED", mac, isolated ? 1 : 0);
++}
++
++/**
++ * @brief read the isolated stations list of the bss (hostapd_cli show_isolated_sta)
++ *
++ * @param pAP accesspoint context
++ * @param list output array of the isolated stations
++ * @param maxEntries size of the output array
++ * @param pNum output number of stations written to the list
++ * @return SWL_RC_OK when the SHOW_ISOLATED_STA cmd is executed successfully (the list may be empty).
++ *         SWL_RC_NOT_IMPLEMENTED when the command is unknown to hostapd
++ *         SWL_RC_ERROR when the command fails, or when the reply is not a valid list (*pNum is then not reliable)
++ *         Otherwise an error code
++ */
++swl_rc_ne wld_ap_hostapd_getIsolatedStationList(T_AccessPoint* pAP, swl_macBin_t* list, size_t maxEntries, size_t* pNum) {
++    ASSERTS_NOT_NULL(pAP, SWL_RC_INVALID_PARAM, ME, "NULL");
++    ASSERTS_NOT_NULL(list, SWL_RC_INVALID_PARAM, ME, "NULL");
++    ASSERTS_NOT_NULL(pNum, SWL_RC_INVALID_PARAM, ME, "NULL");
++    *pNum = 0;
++    ASSERTS_TRUE(wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface), SWL_RC_INVALID_STATE, ME, "%s: wpaCtrl disconnected", pAP->alias);
++    //room for the listed macs, plus one extra mac to detect an overflowing list
++    char reply[(WLD_PEER_ISOLATION_MAX_ENTRIES + 1) * (SWL_MAC_CHAR_LEN + 1) + 32] = {0};
++    swl_rc_ne rc = wld_wpaCtrl_sendCmdFmtGetResponse(pAP->wpaCtrlInterface, reply, sizeof(reply), "SHOW_ISOLATED_STA");
++    ASSERTI_TRUE(rc >= SWL_RC_OK, SWL_RC_ERROR, ME, "%s: SHOW_ISOLATED_STA failed", pAP->alias);
++    if(swl_str_startsWith(reply, "UNKNOWN COMMAND")) {
++        return SWL_RC_NOT_IMPLEMENTED;
++    }
++    ASSERTI_FALSE(swl_str_startsWith(reply, "FAIL"), SWL_RC_ERROR, ME, "%s: SHOW_ISOLATED_STA refused", pAP->alias);
++    char* saveptr = NULL;
++    for(char* line = strtok_r(reply, "\r\n", &saveptr); line != NULL; line = strtok_r(NULL, "\r\n", &saveptr)) {
++        if(swl_str_matches(line, "EMPTY")) {
++            break;
++        }
++        //an unexpected line or an overflowing list: the list read is not reliable
++        ASSERTI_TRUE(*pNum < maxEntries, SWL_RC_ERROR, ME, "%s: too many isolated sta", pAP->alias);
++        ASSERTI_TRUE(swl_typeMacBin_fromChar(&list[*pNum], line), SWL_RC_ERROR, ME,
++                     "%s: unexpected SHOW_ISOLATED_STA reply (%s)", pAP->alias, line);
++        (*pNum)++;
++    }
++    return SWL_RC_OK;
++}
++
+ /**
+  * @brief delete all MAC addresses on accept/deny access list depending
+  * @param pAP accesspoint
+diff --git a/src/nl80211/wld_hostapd_cfgFile.c b/src/nl80211/wld_hostapd_cfgFile.c
+index 38b6f53..0715f19 100644
+--- a/src/nl80211/wld_hostapd_cfgFile.c
++++ b/src/nl80211/wld_hostapd_cfgFile.c
+@@ -1259,6 +1259,26 @@ static void s_delConfMapEntry(swl_mapChar_t* configMap, const char* key) {
+         swl_mapChar_deleteEntry(configMap, entry);
+     }
+ }
++
++/**
++ * @brief write the per-station isolation list in the hostapd config: isolated_sta_list=<mac>[,<mac>...]
++ *
++ * @param vap accesspoint context
++ * @param vapConfigMap hostapd bss configuration map
++ */
++static void s_writePeerIsolationConfig(T_AccessPoint* vap, swl_mapChar_t* vapConfigMap) {
++    s_delConfMapEntry(vapConfigMap, "isolated_sta_list");
++    wld_ap_peerIsolation_loadFromDm(vap);
++    ASSERTS_TRUE(vap->peerIsolationEnable && (vap->peerIsolationCount > 0), , ME, "%s: no isolated sta", vap->alias);
++    char list[WLD_PEER_ISOLATION_MAX_ENTRIES * SWL_MAC_CHAR_LEN + 1] = {0};
++    for(uint32_t i = 0; i < vap->peerIsolationCount && i < WLD_PEER_ISOLATION_MAX_ENTRIES; i++) {
++        swl_macChar_t macStr;
++        swl_mac_binToChar(&macStr, &vap->peerIsolationList[i]);
++        swl_strlst_cat(list, sizeof(list), ",", macStr.cMac);
++    }
++    swl_mapChar_add(vapConfigMap, "isolated_sta_list", list);
++}
++
+ static void s_writeMfConfig(T_AccessPoint* vap, swl_mapChar_t* vapConfigMap) {
+     wld_banlist_t banList;
+     //hostapd/nl80211 do not support probe filtering, so assume PF entries in dynamic MF
+@@ -1538,6 +1558,7 @@ static bool s_setVapCommonConfig(T_AccessPoint* pAP, swl_mapChar_t* vapConfigMap
+     SAH_TRACEZ_INFO(ME, "%s: TWT twt_responder_caps set to %u", pRad->Name, pRad->twtEnable);
+ 
+     swl_mapCharFmt_addValInt32(vapConfigMap, "ap_isolate", pAP->clientIsolationEnable);
++    s_writePeerIsolationConfig(pAP, vapConfigMap);
+ 
+     if(pAP->vhtMcsNssSet != 0) {
+         //swl_mapCharFmt_addValInt32(vapConfigMap, "vht_mcs_nss_set", pAP->vhtMcsNssSet);
+diff --git a/src/wld_accesspoint.c b/src/wld_accesspoint.c
+index cc1d50e..206d9be 100644
+--- a/src/wld_accesspoint.c
++++ b/src/wld_accesspoint.c
+@@ -396,6 +396,7 @@ static T_AccessPoint* s_createAp(T_Radio* pRad, const char* vapName, uint32_t id
+ 
+     ASSERTW_NOT_NULL(vapObj, pAP, ME, "%s: created local VAP(%s) context with no mapped dm object", pRad->Name, pAP->alias);
+     vapObj->priv = pAP;
++    wld_ap_peerIsolation_init(pAP);
+ 
+     pAP->wpsSessionInfo.intfObj = vapObj;
+     amxd_object_t* wpsinstance = amxd_object_get(vapObj, "WPS");
+diff --git a/src/wld_functionTable.c b/src/wld_functionTable.c
+index d113b60..0c9289e 100644
+--- a/src/wld_functionTable.c
++++ b/src/wld_functionTable.c
+@@ -496,6 +496,16 @@ static int TRAP_mfn_wvap_disassoc_sta_reason(T_AccessPoint* vap, swl_macBin_t* s
+     return WLD_ERROR_NOT_IMPLEMENTED;
+ }
+ 
++static swl_rc_ne TRAP_mfn_wvap_isolated_sta_sync(T_AccessPoint* vap, const swl_macBin_t* staMac, bool isolated) {
++    SAH_TRACEZ_NOTICE(ME, "%p %p %d", vap, staMac, isolated);
++    return SWL_RC_NOT_IMPLEMENTED;
++}
++
++static swl_rc_ne TRAP_mfn_wvap_set_sta_isolated(T_AccessPoint* vap, const swl_macBin_t* staMac, bool isolated) {
++    SAH_TRACEZ_NOTICE(ME, "%p %p %d", vap, staMac, isolated);
++    return SWL_RC_NOT_IMPLEMENTED;
++}
++
+ static swl_rc_ne TRAP_mfn_wvap_ttlm_config(T_AccessPoint* vap, wld_tidLinkMap_m linkMap, wld_tidLinkMapConfig_t* tidLinkMapConfig, int set) {
+     SAH_TRACEZ_NOTICE(ME, "%p %" PRIu16 " %p %d", vap, linkMap, tidLinkMapConfig, set);
+     return SWL_RC_NOT_IMPLEMENTED;
+@@ -894,6 +904,8 @@ void wld_functionTable_init(vendor_t* vendor, T_CWLD_FUNC_TABLE* fta) {
+     FTA_ASSIGN(mfn_wvap_kick_sta);
+     FTA_ASSIGN(mfn_wvap_kick_sta_reason);
+     FTA_ASSIGN(mfn_wvap_disassoc_sta_reason);
++    FTA_ASSIGN(mfn_wvap_isolated_sta_sync);
++    FTA_ASSIGN(mfn_wvap_set_sta_isolated);
+     FTA_ASSIGN(mfn_wvap_ttlm_config);
+     FTA_ASSIGN(mfn_wvap_enable_scs);
+     FTA_ASSIGN(mfn_wvap_enable_mscs);

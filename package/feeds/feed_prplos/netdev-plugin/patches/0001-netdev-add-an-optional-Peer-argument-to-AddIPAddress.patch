@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bahalya <bahalya@qti.qualcomm.com>
+Date: Thu, 3 Dec 2026 13:27:02 +0530
+Subject: [PATCH] netdev: add an optional Peer argument to AddIPAddress and
+ UpdateIPAddress
+
+Point-to-point links (PPP) have a peer address that has to be set
+together with the local address. Add an optional Peer argument and pass
+it to the kernel with IFA_ADDRESS. Callers that do not pass it behave as
+before. Needed by the ip-manager change that creates the IPCP address
+entry for a PPP interface.
+
+Signed-off-by: bahalya <bahalya@qti.qualcomm.com>
+---
+ include_priv/netdev_rpc_utils.h |  3 ++-
+ odl/netdev_rpc_functions.odl    |  5 +++--
+ src/dm_rpc.c                    | 10 ++++++----
+ src/dm_rpc_utils.c              | 15 +++++++++++++--
+ 4 files changed, 24 insertions(+), 9 deletions(-)
+
+diff --git a/include_priv/netdev_rpc_utils.h b/include_priv/netdev_rpc_utils.h
+index d064228..46ac6d1 100644
+--- a/include_priv/netdev_rpc_utils.h
++++ b/include_priv/netdev_rpc_utils.h
+@@ -72,7 +72,8 @@ bool nl_ip_address(uint8_t action_type,
+                    unsigned char family,
+                    const char* ip_addr,
+                    const char* ifname,
+-                   uint8_t prefixlen);
++                   uint8_t prefixlen,
++                   const char* peer);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/odl/netdev_rpc_functions.odl b/odl/netdev_rpc_functions.odl
+index 31c4a56..db4c5d3 100644
+--- a/odl/netdev_rpc_functions.odl
++++ b/odl/netdev_rpc_functions.odl
+@@ -6,12 +6,13 @@
+          * @param IPAddress [MANDATORY] The IP address that needs to be added.
+          * @param PrefixLen [MANDATORY] The prefix length of the address.
+          * @param IPv4 [MANDATORY] Used to indicate if the address is an IPv4 (true) or IPv6 (false) address.
++         * @param Peer [OPTIONAL] IPv4 address of the other end of a point-to-point link (PPP). It is set as the peer of the address.
+          * @return The function does not return any data other then the status value. If the function is successful, amxd_status_ok will be returned
+          * @error amxd_status_invalid_value : The function was not able to set the IP address with the provided data.
+          *
+          * @version 1.0
+          */
+-        void AddIPAddress(%mandatory string IPAddress, %mandatory uint32 PrefixLen, %mandatory bool IPv4);
++        void AddIPAddress(%mandatory string IPAddress, %mandatory uint32 PrefixLen, %mandatory bool IPv4, string Peer);
+ 
+         /**
+          * This function will remove the old IP address and then check if the new IP address is already set, if not it will add the address to this interface.
+@@ -26,7 +27,7 @@
+          *
+          * @version 1.0
+          */
+-        void UpdateIPAddress(%mandatory string OldIPAddress, %mandatory uint32 OldPrefixLen, %mandatory string IPAddress, %mandatory uint32 PrefixLen, %mandatory bool IPv4);
++        void UpdateIPAddress(%mandatory string OldIPAddress, %mandatory uint32 OldPrefixLen, %mandatory string IPAddress, %mandatory uint32 PrefixLen, %mandatory bool IPv4, string Peer);
+ 
+         /**
+          * This function will remove the requested address from this interface.
+diff --git a/src/dm_rpc.c b/src/dm_rpc.c
+index 9cfb945..fbf9d82 100644
+--- a/src/dm_rpc.c
++++ b/src/dm_rpc.c
+@@ -128,6 +128,7 @@ amxd_status_t _AddIPAddress(amxd_object_t* link_obj, UNUSED amxd_function_t* fun
+     bool ipv4 = GET_BOOL(args, "IPv4");
+     const cstring_t ip_addr = GET_CHAR(args, "IPAddress");
+     int prefixlen = GET_UINT32(args, "PrefixLen");
++    const cstring_t peer = GET_CHAR(args, "Peer");
+     unsigned char family = ipv4 ? AF_INET : AF_INET6;
+     int max_prefixlen = ipv4 ? 32 : 128;
+ 
+@@ -136,7 +137,7 @@ amxd_status_t _AddIPAddress(amxd_object_t* link_obj, UNUSED amxd_function_t* fun
+ 
+     if(!ip_already_exist(link_obj, ipv4, ip_addr, prefixlen)) {
+         SAH_TRACEZ_INFO(ME, "Adding %s/%d to %s", ip_addr, prefixlen, link_obj->name);
+-        when_false_trace(nl_ip_address(RTM_NEWADDR, family, ip_addr, link_obj->name, prefixlen),
++        when_false_trace(nl_ip_address(RTM_NEWADDR, family, ip_addr, link_obj->name, prefixlen, peer),
+                          exit, ERROR, "Failed to set '%s/%d' on %s", ip_addr, prefixlen, link_obj->name);
+     }
+ 
+@@ -154,6 +155,7 @@ amxd_status_t _UpdateIPAddress(amxd_object_t* link_obj, UNUSED amxd_function_t*
+     const cstring_t ip_addr = GET_CHAR(args, "IPAddress");
+     const cstring_t old_ip_addr = GET_CHAR(args, "OldIPAddress");
+     int prefixlen = GET_UINT32(args, "PrefixLen");
++    const cstring_t peer = GET_CHAR(args, "Peer");
+     int old_prefixlen = GET_UINT32(args, "OldPrefixLen");
+     unsigned char family = ipv4 ? AF_INET : AF_INET6;
+     int max_prefixlen = ipv4 ? 32 : 128;
+@@ -166,13 +168,13 @@ amxd_status_t _UpdateIPAddress(amxd_object_t* link_obj, UNUSED amxd_function_t*
+     SAH_TRACEZ_INFO(ME, "Changing %s/%d to %s/%d on %s", old_ip_addr, old_prefixlen, ip_addr, prefixlen, link_obj->name);
+ 
+     if((prefixlen != old_prefixlen) || (0 != strncmp(ip_addr, old_ip_addr, strlen(ip_addr)))) {
+-        when_false_trace(nl_ip_address(RTM_DELADDR, family, old_ip_addr, link_obj->name, old_prefixlen),
++        when_false_trace(nl_ip_address(RTM_DELADDR, family, old_ip_addr, link_obj->name, old_prefixlen, NULL),
+                          exit, ERROR, "Failed to delete '%s/%d'", old_ip_addr, old_prefixlen);
+     }
+ 
+     if(!ip_already_exist(link_obj, ipv4, ip_addr, prefixlen)) {
+         SAH_TRACEZ_INFO(ME, "Adding %s/%d to %s", ip_addr, prefixlen, link_obj->name);
+-        when_false_trace(nl_ip_address(RTM_NEWADDR, family, ip_addr, link_obj->name, prefixlen),
++        when_false_trace(nl_ip_address(RTM_NEWADDR, family, ip_addr, link_obj->name, prefixlen, peer),
+                          exit, ERROR, "Failed to set '%s/%d' on %s", ip_addr, prefixlen, link_obj->name);
+     }
+ 
+@@ -197,7 +199,7 @@ amxd_status_t _DeleteIPAddress(amxd_object_t* link_obj, UNUSED amxd_function_t*
+ 
+     SAH_TRACEZ_INFO(ME, "Deleting %s/%d from %s", ip_addr, prefixlen, link_obj->name);
+ 
+-    when_false_trace(nl_ip_address(RTM_DELADDR, family, ip_addr, link_obj->name, prefixlen),
++    when_false_trace(nl_ip_address(RTM_DELADDR, family, ip_addr, link_obj->name, prefixlen, NULL),
+                      exit, ERROR, "Failed to delete '%s/%d' from %s", ip_addr, prefixlen, link_obj->name);
+ 
+     status = amxd_status_ok;
+diff --git a/src/dm_rpc_utils.c b/src/dm_rpc_utils.c
+index fad6848..0655fa4 100644
+--- a/src/dm_rpc_utils.c
++++ b/src/dm_rpc_utils.c
+@@ -87,10 +87,12 @@ bool nl_ip_address(uint8_t action_type,
+                    unsigned char family,
+                    const char* ip_addr,
+                    const char* ifname,
+-                   uint8_t prefixlen) {
++                   uint8_t prefixlen,
++                   const char* peer) {
+     SAH_TRACEZ_IN(ME);
+     bool rv = false;
+     unsigned short flags = 0;
++    bool peer_set = false;
+     unsigned char addr_buf[sizeof(struct in6_addr)];
+     rtnlmsg_t* msg = rtnlmsg_instance();
+ 
+@@ -126,8 +128,17 @@ bool nl_ip_address(uint8_t action_type,
+     inet_pton(family, ip_addr, addr_buf);
+     rtnlmsg_addAttr(msg, IFA_LOCAL, addrlen(family), addr_buf);
+ 
++    // Point-to-point address (for example PPP): the peer is the other end, the kernel adds the route to it
++    if((action_type == RTM_NEWADDR) && (family == AF_INET) && (peer != NULL) && (*peer != 0)) {
++        unsigned char peer_buf[sizeof(struct in_addr)];
++        if(inet_pton(AF_INET, peer, peer_buf) == 1) {
++            rtnlmsg_addAttr(msg, IFA_ADDRESS, sizeof(peer_buf), peer_buf);
++            peer_set = true;
++        }
++    }
++
+     // Request kernel not to add prefix route when the prefix is only matching the local address
+-    if((action_type == RTM_NEWADDR) && (prefixlen == ((family == AF_INET)? 32 : 128))) {
++    if((action_type == RTM_NEWADDR) && !peer_set && (prefixlen == ((family == AF_INET)? 32 : 128))) {
+         uint32_t ifa_flags = IFA_F_NOPREFIXROUTE;
+         rtnlmsg_addAttr(msg, IFA_FLAGS, sizeof(ifa_flags), &ifa_flags);
+     }
+-- 
+2.43.0
+

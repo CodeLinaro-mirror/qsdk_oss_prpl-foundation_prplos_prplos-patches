@@ -1,0 +1,70 @@
+From: Deepak Kumar <deepaku@qti.qualcomm.com>
+Date: Thu, 26 Nov 2026 00:00:00 +0530
+Subject: [PATCH] pwhm: fix MLO duplicate AssociatedDevice on cross-AP
+ connect events
+
+In a multi-link (MLO) WDS backhaul setup, each affiliated link of the same
+MLD station is reported through its own AccessPoint/VAP instance. pwhm-v7.31.11
+already dedups the WDS-STA-INTERFACE-ADDED and Reassociation Request paths
+against other APs before creating an AssociatedDevice, and already
+(re)activates an affiliated-link entry when a known, authenticated station
+reconnects on its own AP. However, s_apStationConnectedEvt() still resolved
+its AssociatedDevice with a plain, AP-local
+wld_vap_findOrCreateAssociatedDevice() call: if an MLD station's secondary
+link reports its AP-STA-CONNECTED event before any other path has seen that
+MAC on this AP, a second, duplicate AssociatedDevice is created here instead
+of reusing the Active one already owned by the station's other AP/link.
+
+Add the shared static helper s_findOrCreateAssocDeviceAcrossAp() and use it
+in s_apStationConnectedEvt(): it first looks up an existing AssociatedDevice
+on the local AP, then falls back to an Active match on any other AP for the
+same MAC, before creating a new one.
+
+Signed-off-by: Deepak Kumar <deepaku@qti.qualcomm.com>
+---
+ src/Plugin/wifiGen_eventHandlers.c | 25 ++++++++++++++++++++++++-
+ 1 file changed, 24 insertions(+), 1 deletion(-)
+
+--- a/src/Plugin/wifiGen_eventHandlers.c
++++ b/src/Plugin/wifiGen_eventHandlers.c
+@@ -1981,7 +1981,31 @@
+ }
+
+ static void s_syncStaAssocInfo(T_AccessPoint* pAP, T_AssociatedDevice* pAD);
+
++/* Find an existing AssociatedDevice for macAddress anywhere across the radio's
++ * APs (an MLD STA may already be known under a different AP/link than pAP),
++ * falling back to creating a new one under pAP only when none is found.
++ * Only reuses a cross-AP match when it is Active, to avoid pulling in a
++ * stale/leftover entry from an unrelated AP. */
++static T_AssociatedDevice* s_findOrCreateAssocDeviceAcrossAp(T_AccessPoint* pAP, swl_macBin_t* macAddress) {
++    T_AssociatedDevice* pAD = wld_vap_find_asociatedDevice(pAP, macAddress);
++    if(pAD == NULL) {
++        T_AccessPoint* pOwnerAP = wld_ad_getAssociatedApByMac(macAddress);
++        if((pOwnerAP != NULL) && (pOwnerAP != pAP)) {
++            T_AssociatedDevice* pExistingAD = wld_vap_find_asociatedDevice(pOwnerAP, macAddress);
++            if((pExistingAD != NULL) && pExistingAD->Active) {
++                SAH_TRACEZ_INFO(ME, "%s: station %s already associated via %s, reusing its device",
++                                pAP->alias, swl_typeMacBin_toBuf32Ref(macAddress).buf, pOwnerAP->alias);
++                pAD = pExistingAD;
++            }
++        }
++    }
++    if(pAD == NULL) {
++        pAD = wld_vap_findOrCreateAssociatedDevice(pAP, macAddress);
++    }
++    return pAD;
++}
++
+ static void s_apStationConnectedEvt(void* pRef, char* ifName, swl_macBin_t* macAddress) {
+     T_AccessPoint* pAP = (T_AccessPoint*) pRef;
+     ASSERT_NOT_NULL(pAP, , ME, "NULL");
+@@ -1989,7 +2013,7 @@
+
+     SAH_TRACEZ_INFO(ME, "%s: connecting station %s", pAP->alias, swl_typeMacBin_toBuf32Ref(macAddress).buf);
+
+-    T_AssociatedDevice* pAD = wld_vap_findOrCreateAssociatedDevice(pAP, macAddress);
++    T_AssociatedDevice* pAD = s_findOrCreateAssocDeviceAcrossAp(pAP, macAddress);
+     ASSERT_NOT_NULL(pAD, , ME, "%s: Failure to create associated device %s", pAP->alias,
+                     swl_typeMacBin_toBuf32Ref(macAddress).buf);
+

@@ -1,0 +1,42 @@
+From: Deepak Kumar <deepaku@qti.qualcomm.com>
+Date: Wed, 2 Dec 2026 00:00:00 +0530
+Subject: [PATCH] pwhm: fix AssociatedDevice[] array hole on MLO main-link
+ reassignment
+
+wld_ad_reassignMainLinkDevice() removes the station from the source AP's
+AssociatedDevice[] array by nulling AssociatedDevice[idxOnFromAP] and
+decrementing AssociatedDeviceNumberOfEntries, without shifting the
+remaining entries down. Every other removal site in this file (see
+wld_ad_delAssociatedDevice()) compacts the array after removal; this one
+does not. When the reassigned device is not the last entry on the source
+AP (e.g. another station, or a leftover duplicate device from the
+AP-STA-CONNECTED cross-AP dedup path, is already registered there), this
+leaves a NULL hole inside the valid index range and silently excludes a
+still-active device beyond the new (too small) count. Any later unguarded
+iteration over AssociatedDevice[0..AssociatedDeviceNumberOfEntries) that
+dereferences the entry directly then crashes on the NULL slot, which
+reproduces as a wld crash/restart on MLO client (re)connection.
+
+Compact the array the same way wld_ad_delAssociatedDevice() does.
+
+Signed-off-by: Deepak Kumar <deepaku@qti.qualcomm.com>
+---
+ src/wld_assocdev.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+--- a/src/wld_assocdev.c
++++ b/src/wld_assocdev.c
+@@ -1847,8 +1847,11 @@ void wld_ad_reassignMainLinkDevice(T_AssociatedDevice* pAD, T_AccessPoint* pFr
+         wld_ad_deactivateAfSta(pAD, pAfStaOnOldAP);
+     }
+
+-    pFromAP->AssociatedDevice[idxOnFromAP] = NULL;
+-    pFromAP->AssociatedDeviceNumberOfEntries--;
++    for(int i = idxOnFromAP; i < (pFromAP->AssociatedDeviceNumberOfEntries - 1); i++) {
++        pFromAP->AssociatedDevice[i] = pFromAP->AssociatedDevice[i + 1];
++    }
++    pFromAP->AssociatedDevice[pFromAP->AssociatedDeviceNumberOfEntries - 1] = NULL;
++    pFromAP->AssociatedDeviceNumberOfEntries--;
+
+     wld_affiliatedSta_t* pNewAfStaOnFromAP = wld_ad_getOrAddAffiliatedSta(pAD, pFromAP);
+     if(pNewAfStaOnFromAP != NULL) {

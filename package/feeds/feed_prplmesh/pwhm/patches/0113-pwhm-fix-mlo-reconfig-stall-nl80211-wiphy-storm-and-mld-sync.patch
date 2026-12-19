@@ -1,0 +1,472 @@
+From: Kartheek E <karte@qti.qualcomm.com>
+Subject: [PATCH] pwhm: fix MLO reconfig stall, nl80211 wiphy storm and MLD param sync race
+
+- wld_ap_hostapd_removeBss(): fall back to the WLD alias when STATUS-DRIVER
+  reports no "ifname" for a BSS that is already detached/migrated, instead
+  of hard-failing and retrying forever.
+- s_schedNextAction(): a pending GEN_FSM_ENABLE_AP on an AP falls back to a
+  full hostapd restart instead of silently dropping the RE_ADD_LINK/TOGGLE
+  action.
+- wld_mld_t gains bnEnabled/bnEnabledSet: s_reconfigureNeighLinkAPs() now
+  detects a resolved 802.11bn (UHR) change on the trigger link and
+  propagates it to sibling AP MLD links (instead of leaving their hostapd
+  config stale), scheduling a live GEN_FSM_SYNC_RAD resync. hostapd's own
+  cross-link ieee80211bn consistency check otherwise rejects the link join
+  forever, exhausting NFT/nl80211 handles until hostapd exits. See
+  wld_hostapd_cfgFile_setRadioConfig() and wld_rad_getUsableApMldLink().
+
+Signed-off-by: Kartheek E <karte@qti.qualcomm.com>
+---
+ include/wld/wld_mld.h             |    2 
+ include/wld/wld_radio.h           |    1 
+ src/Plugin/wifiGen_fsm.c          |  142 ++++++++++++++++++++++++++++++++++----
+ src/Plugin/wifiGen_mld.c          |   26 ++++++
+ src/nl80211/wld_hostapd_ap_api.c  |    9 ++
+ src/nl80211/wld_hostapd_cfgFile.c |   11 ++
+ src/nl80211/wld_nl80211_core.c    |    1
+ src/nl80211/wld_rad_hostapd_api.c |   34 ++++++++-
+ src/wld_radio.c                   |   11 ++
+ 9 files changed, 219 insertions(+), 18 deletions(-)
+
+--- a/include/wld/wld_mld.h
++++ b/include/wld/wld_mld.h
+@@ -194,6 +194,8 @@
+     wld_tidLinkMap_t tidLinkMapList[TID_LINK_MAP_DIRECTION_MAX][TID_NUM];  /**< Link maps per direction and TID [direction][tid] */
+     bool hostapdRebuildPending;                                            /* Serialize migration of this MLD's runtime anchor */
+     T_SSID* pPendingMovedLink;                                             /* Link moved out while runtime anchor is being migrated */
++    bool bnEnabled;                                                        /* MLD-wide resolved/agreed 802.11bn (UHR) state */
++    bool bnEnabledSet;                                                     /* true once bnEnabled has been established by any member link */
+ };
+ 
+ /**
+--- a/include/wld/wld_radio.h
++++ b/include/wld/wld_radio.h
+@@ -256,8 +256,9 @@
+ swl_rc_ne wld_rad_resetApMldLinks(T_Radio* pRad);
+ bool wld_rad_is11beUsable(T_Radio* pRad);
+ bool wld_rad_is11bnUsable(T_Radio* pRad);
++wld_mldLink_t* wld_rad_getUsableApMldLink(T_Radio* pRad);
+ bool wld_rad_isNPCAConfigSupported(T_Radio* pRad);
+ bool wld_rad_hasIntfEnableSyncMissing(T_Radio* pRad);
+
+ /**
+  * @Brief Returns true when a valid SSID.MLDUnits is required in order
+--- a/src/Plugin/wifiGen_fsm.c
++++ b/src/Plugin/wifiGen_fsm.c
+@@ -438,6 +438,31 @@ static void s_clearApAcAction(T_Radio* p
+ }
+ 
+ /**
++ * @brief clear a provided action from all radio's APs ACtive bitmaps, and for
++ * each enabled AP that loses it, schedule GEN_FSM_ENABLE_AP so its runtime
++ * state gets reconciled instead of being silently abandoned. The caller's
++ * assumption that a pending hostapd (re)start will bring every AP back up on
++ * its own does not hold when that (re)start only partially succeeds (eg a
++ * secondary BSS whose vdev is torn down by hostapd's own "already started"
++ * race, while the main BSS gets an explicit recovery path).
++ *
++ * @param pRad pointer to radio context
++ * @param action id of action to be cleared
++ *
++ * @return void
++ */
++static void s_clearApAcActionAndResync(T_Radio* pRad, wifiGen_fsmStates_e action) {
++    T_AccessPoint* pAP = NULL;
++    wld_rad_forEachAp(pAP, pRad) {
++        clearBitLongArray(pAP->fsm.FSM_AC_BitActionArray, FSM_BW, action);
++        if(wld_ap_isEnabledWithRef(pAP)) {
++            setBitLongArray(pAP->fsm.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_ENABLE_AP);
++            setBitLongArray(pRad->fsmRad.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_ENABLE_AP);
++        }
++    }
++}
++
++/**
+  * @brief check whether wpactrl cmd "LINK_REMOVE" is supported by radio's hostapd instance:
+  * when not yet learned, the checking is done in the hostapd help output message
+  *
+@@ -588,7 +613,9 @@ static void s_schedNextAction(wld_secDmn
+         }
+         break;
+     case SECDMN_ACTION_OK_NEED_RE_ADD_LINK:
+-        if(!isBitSetLongArray(pAP->fsm.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_ENABLE_AP)) {
++        if(isBitSetLongArray(pAP->fsm.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_ENABLE_AP)) {
++            s_schedNextAction(SECDMN_ACTION_OK_NEED_RESTART, NULL, pRad);
++        } else {
+             if(s_fetchHigherApplyAction(pRad->fsmRad.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_UPDATE_HOSTAPD, radFsmBit) < 0) {
+                 setBitLongArray(pAP->fsm.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_ADD_LINK);
+                 setBitLongArray(pRad->fsmRad.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_ADD_LINK);
+@@ -604,7 +631,7 @@ static void s_schedNextAction(wld_secDmn
+          */
+         if(s_hasMultiLinkApMld(pRad)) {
+             SAH_TRACEZ_WARNING(ME, "%s: 11be/mlo enabled => need to re-add config isof toggle", pRad->Name);
+-            s_schedNextAction(SECDMN_ACTION_OK_NEED_RE_ADD, pAP, pRad);
++            s_schedNextAction(SECDMN_ACTION_OK_NEED_RESTART, NULL, pRad);
+             return;
+         }
+         if(s_setApplyAction(pRad->fsmRad.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_ENABLE_HOSTAPD, radFsmBit)) {
+@@ -1059,6 +1086,8 @@ static int32_t s_getExistingMloLinkId(T_
+     return pLinkInfo->link.linkId;
+ }
+ 
++static bool s_finalizeAddedLink(T_AccessPoint* pAP, T_Radio* pRad, bool wasHostapdRemoved, int32_t existingLinkId);
++
+ /**
+  * @brief FSM action to add a link or BSS to a running hostapd instance
+  *
+@@ -1126,21 +1155,53 @@ static bool s_doAddLink(T_AccessPoint* p
+         wld_rad_hostapd_setMiscParams(pRad);
+         wifiGen_hapd_restoreMainIface(pRad);
+ 
+-        /* Refresh per-BSS config files so the channel matches the radio's current
+-         * operating channel (which may differ from the startup default when the EP
+-         * connected on a different channel before FH was enabled). */
+-        wld_hostapd_cfgFile_updatePerBssConfigs(pRad);
++        /* Refresh the radio's own combined cfgFile too, not just the per-BSS
++         * files: wld_rad_hostapd_addConf()'s "all VAPs missing" fallback sends
++         * this file as-is via "ADD bss_config=", so it must carry the current
++         * mld_ap/mld_addr for rejoining an already-retained MLD, not whatever
++         * was last written before the other links came up. */
++        wld_hostapd_cfgFile_createExt(pRad);
+ 
++        uint32_t nPendingAddLinkVaps = 0;
++        T_AccessPoint* pOther = NULL;
++        wld_rad_forEachAp(pOther, pRad) {
++            if(wld_ap_isEnabledWithRef(pOther) &&
++               isBitSetLongArray(pOther->fsm.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_ADD_LINK)) {
++                nPendingAddLinkVaps++;
++            }
++        }
+         SAH_TRACEZ_INFO(ME, "%s: adding BSS config for AP %s", pRad->Name, pAP->alias);
+-        swl_rc_ne rc = wld_ap_hostapd_addBssConf(pAP);
+-        if(!swl_rc_isOk(rc)) {
++        swl_rc_ne rc = (nPendingAddLinkVaps > 1) ? wld_rad_hostapd_addConf(pRad) : wld_ap_hostapd_addBssConf(pAP);
++        if(!swl_rc_isOk(rc) && (rc != SWL_RC_CONTINUE)) {
+             SAH_TRACEZ_ERROR(ME, "%s: BSS add failed; retain only this ADD_LINK action", pAP->alias);
+             pRad->fsmRad.timeout_msec = 1000;
+             return false;
+         }
++        if(nPendingAddLinkVaps > 1) {
++            wld_rad_forEachAp(pOther, pRad) {
++                if((pOther != pAP) && wld_ap_isEnabledWithRef(pOther) &&
++                   isBitSetLongArray(pOther->fsm.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_ADD_LINK) &&
++                   wld_wpaCtrlInterface_checkConnectionPath(pOther->wpaCtrlInterface)) {
++                    /* This sibling's BSS was just created by the same combined
++                     * add above: run its own completion (MAC resync, state
++                     * update, deauth restore, MLD bookkeeping) instead of
++                     * just dropping its action, or its link never finalizes. */
++                    wld_mld_t* pOtherMld = ((pOther->pSSID != NULL) && (pOther->pSSID->pMldLink != NULL)) ?
++                        pOther->pSSID->pMldLink->pMld : NULL;
++                    bool otherWasHostapdRemoved = (pOtherMld != NULL) && pOtherMld->hostapdRemoved;
++                    if(s_finalizeAddedLink(pOther, pRad, otherWasHostapdRemoved, NO_LINK_ID)) {
++                        clearBitLongArray(pOther->fsm.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_ADD_LINK);
++                    }
++                }
++            }
++        }
+ 
+         SAH_TRACEZ_INFO(ME, "%s: BSS config for AP %s added successfully", pRad->Name, pAP->alias);
+     }
++    return s_finalizeAddedLink(pAP, pRad, wasHostapdRemoved, existingLinkId);
++}
++
++static bool s_finalizeAddedLink(T_AccessPoint* pAP, T_Radio* pRad, bool wasHostapdRemoved, int32_t existingLinkId) {
+     if((pAP->pSSID != NULL) && (pAP->pSSID->pMldLink != NULL) &&
+        (pAP->pSSID->pMldLink->pMld != NULL)) {
+         wld_mld_t* pAddedMld = pAP->pSSID->pMldLink->pMld;
+@@ -1196,6 +1257,15 @@ static bool s_doAddLink(T_AccessPoint* p
+     }
+     wld_wpaCtrlMngr_checkAllIfaces(wld_secDmn_getWpaCtrlMgr(pRad->hostapd));
+     setBitLongArray(pRad->fsmRad.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_SYNC_STATE);
++    if(pAP->index > 0) {
++        wld_nl80211_ifaceInfo_t liveIfaceInfo;
++        memset(&liveIfaceInfo, 0, sizeof(liveIfaceInfo));
++        if(swl_rc_isOk(wld_nl80211_getInterfaceInfo(wld_nl80211_getSharedState(), pAP->index, &liveIfaceInfo)) &&
++           !swl_mac_binIsNull(&liveIfaceInfo.mac) &&
++           !SWL_MAC_BIN_MATCHES((swl_macBin_t*) pAP->pSSID->BSSID, &liveIfaceInfo.mac)) {
++            wld_ssid_setBssid(pAP->pSSID, &liveIfaceInfo.mac);
++        }
++    }
+     wld_vap_updateState(pAP);
+     if(!swl_rc_isOk(wld_ap_hostapd_restoreMloAddDeauth(pAP))) {
+         if(++pAP->fsm.retryCount < 5) {
+@@ -1607,10 +1677,24 @@ static bool s_doRemoveLink(T_AccessPoint
+         pRad->fsmRad.timeout_msec = 500;
+         return swl_rc_isOk(migration);
+     }
+-    ASSERTS_TRUE(wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface), true, ME,
+-                 "%s: wpaCtrl disconnected", pAP->alias);
++    if(!wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface)) {
++        /* A transiently disconnected ctrl socket (eg a sibling SET_MBSSID_TX
++         * restarting this radio's vdevs) must not be treated as "nothing to
++         * remove": hostapd's own MLD/BSS config for this link is still
++         * registered, so skipping the removal here leaves it permanently
++         * stale and collides with a later re-add at the same hw_idx. Retry
++         * instead of silently clearing the action. */
++        if(++pAP->fsm.retryCount < 5) {
++            pRad->fsmRad.timeout_msec = 500;
++            return false;
++        }
++        SAH_TRACEZ_ERROR(ME, "%s: wpaCtrl disconnected; giving up on link removal", pAP->alias);
++        pAP->fsm.retryCount = 0;
++        pAP->fsm.FSM_Error = 1;
++        return true;
++    }
+     ASSERTI_TRUE(wld_wpaCtrlInterface_checkConnectionPath(pAP->wpaCtrlInterface), true,
+                  ME, "%s: wpaCtrl sock removed", pAP->alias);
+
+     uint32_t nLinks = 0;
+     bool isRemoveLinkSupported = s_isLinkRemoveSupported(pRad);
+@@ -1744,7 +1828,7 @@ static bool s_doStopHostapd(T_Radio* pRa
+         if(isBitSetLongArray(pRad->fsmRad.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_START_HOSTAPD) &&
+            hasApMldAction && !hasApMldMultiLink) {
+             SAH_TRACEZ_WARNING(ME, "%s: skip mld handler as no multilink ", pRad->Name);
+-            s_clearApAcAction(pRad, GEN_FSM_MOD_MLD);
++            s_clearApAcActionAndResync(pRad, GEN_FSM_MOD_MLD);
+         }
+         return true;
+     }
+@@ -1768,7 +1852,7 @@ static bool s_doStopHostapd(T_Radio* pRa
+                 return true;
+             }
+             SAH_TRACEZ_WARNING(ME, "%s: skip mld handler as no multilink", pRad->Name);
+-            s_clearApAcAction(pRad, GEN_FSM_MOD_MLD);
++            s_clearApAcActionAndResync(pRad, GEN_FSM_MOD_MLD);
+         }
+         if(wld_secDmn_hasReadyGlobalCtrlIface(pRad->hostapd)) {
+             SAH_TRACEZ_INFO(ME, "%s: need to remove config", pRad->Name);
+@@ -2238,13 +2322,41 @@ static bool s_doEnableHostapd(T_Radio* p
+        wld_secDmn_isGrpMember(pRad->hostapd)) {
+         T_AccessPoint* pAP = NULL;
+         wld_rad_forEachAp(pAP, pRad) {
+-            if(pAP && !wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface)) {
++            if(!pAP) {
++                continue;
++            }
++            bool needsAddLink = !wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface);
++            if(!needsAddLink) {
++                /* wpaCtrlInterface_isReady only reflects ctrl-socket
++                 * connectivity, which can be re-established (eg via
++                 * wld_wpaCtrlMngr_checkAllIfaces()'s socket-dir scan) even
++                 * when hostapd's own "already started" re-entrancy guard
++                 * tore this AP's vdev back down without restoring its
++                 * channel/SSID. Cross-check the live kernel interface state
++                 * so a BSS left bare by that race still gets ADD_LINK. */
++                wld_nl80211_ifaceInfo_t liveIfaceInfo;
++                memset(&liveIfaceInfo, 0, sizeof(liveIfaceInfo));
++                if(!swl_rc_isOk(wld_nl80211_getInterfaceInfo(wld_nl80211_getSharedState(), pAP->index, &liveIfaceInfo)) ||
++                   (liveIfaceInfo.chanSpec.ctrlFreq == 0)) {
++                    needsAddLink = true;
++                }
++            }
++            if(needsAddLink) {
+                 SAH_TRACEZ_WARNING(ME, "%s: scheduling ADD_LINK for %s after FH restore ENABLE",
+                                    pRad->Name, pAP->alias);
+                 setBitLongArray(pAP->fsm.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_ADD_LINK);
+                 setBitLongArray(pRad->fsmRad.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_ADD_LINK);
+             }
+         }
++    } else {
++        /* global ctrl iface/group membership not ready yet (eg a secondary
++         * BSS vdev was just torn down by hostapd's own re-entrancy guard):
++         * keep GEN_FSM_ENABLE_HOSTAPD pending instead of a bare "return true"
++         * here, so any not-yet-ready AP still gets its ADD_LINK scheduled on
++         * a later retry of this same handler, instead of being silently
++         * abandoned with no runtime BSS and no further FSM action pending. */
++        SAH_TRACEZ_WARNING(ME, "%s: global ctrl iface/group not ready: retry enabling", pRad->Name);
++        return false;
+     }
+     return true;
+ }
+@@ -2431,6 +2543,10 @@ static bool s_doSetApMld(T_AccessPoint*
+         SAH_TRACEZ_WARNING(ME, "%s: missing link will rejoin at hostapd start; preserve its MLD", pAP->alias);
+         return true;
+     }
++    if(!wld_ap_isEnabledWithRef(pAP) &&
++       isBitSetLongArray(pAP->fsm.FSM_AC_BitActionArray, FSM_BW, GEN_FSM_ENABLE_AP)) {
++        return true;
++    }
+     /* Numeric MLDUnit is not a hostapd configuration key. For a moving
+      * anchor, interface/mld_ap/address can all compare equal even though
+      * other runtime links now belong to a different WLD MLD. */
+--- a/src/Plugin/wifiGen_mld.c
++++ b/src/Plugin/wifiGen_mld.c
+@@ -62,6 +62,7 @@
+ #include "wld/wld.h"
+ #include "wld/wld_util.h"
+ #include "wld/wld_radio.h"
++#include "wld/wld_radioOperatingStandards.h"
+ #include "wld/wld_ssid.h"
+ #include "wld/wld_accesspoint.h"
+ #include "wld/wld_linuxIfUtils.h"
+@@ -71,6 +72,7 @@
+ #include "wld/wld_ap_nl80211.h"
+ #include "wld/wld_hostapd_ap_api.h"
+ #include "wld/Utils/wld_autoCommitMgr.h"
++#include "wifiGen_fsm.h"
+ #include "wifiGen_hapd.h"
+ #include "wifiGen_mld.h"
+ 
+@@ -466,6 +468,20 @@
+ 
+     wld_mldLink_t* pLink = pSSID->pMldLink;
+     s_promotePrimaryLinkForReconfig(pSSID);
++
++    /* Detect whether the trigger link's own resolved 802.11bn (UHR) state changed,
++     * and refresh the MLD group's agreed BN state. Gated on the TRIGGER's own
++     * usability: if this change instead drops the trigger out of the MLO group
++     * (e.g. disabling 802.11be), it must not touch the group's agreed BN state. */
++    bool bnPropagate = false;
++    T_Radio* pTrigRad = pSSID->RADIO_PARENT;
++    if((pTrigRad != NULL) && wld_mld_isLinkUsable(pLink) && (pLink != NULL) && (pLink->pMld != NULL)) {
++        bool newBnEnabled = wld_rad_checkEnabledRadStd(pTrigRad, SWL_RADSTD_BN);
++        bnPropagate = (!pLink->pMld->bnEnabledSet) || (pLink->pMld->bnEnabled != newBnEnabled);
++        pLink->pMld->bnEnabled = newBnEnabled;
++        pLink->pMld->bnEnabledSet = true;
++    }
++
+     T_AccessPoint* aNgAPs[wld_mld_countNeighLinks(pLink) + 1];
+     memset(aNgAPs, 0, sizeof(aNgAPs));
+     size_t nNgAPs = 0;
+@@ -489,6 +505,16 @@
+             } else if(isConfigured && (pPrimLink == pLink) &&
+                        (wld_mld_getPrimaryLink(pLink) == pLink)) {
+                 needUpdateConf = true;
++            } else if(bnPropagate && isConfigured && isUsable) {
++                /* MLD-wide agreed 802.11bn state changed on the trigger link: this
++                 * sibling stays joined to the MLD (needUpdateConf stays false, no
++                 * unconfigure/re-ADD_LINK), but its hostapd config must be rewritten
++                 * with the newly agreed ieee80211bn value below. Also force a live
++                 * resync of its radio so an already-running hostapd picks up the
++                 * corrected value before the trigger radio's next ADD_LINK attempt. */
++                if(pNgAP->pRadio != NULL) {
++                    setBitLongArray(pNgAP->pRadio->fsmRad.FSM_BitActionArray, FSM_BW, GEN_FSM_SYNC_RAD);
++                }
+             } else {
+                 continue;
+             }
+--- a/src/nl80211/wld_hostapd_ap_api.c
++++ b/src/nl80211/wld_hostapd_ap_api.c
+@@ -2232,8 +2232,15 @@ swl_rc_ne wld_ap_hostapd_removeBss(T_AccessPoint* pAP) {
+     char tgtIface[IFNAMSIZ] = {0};
+     swl_str_copy(tgtIface, sizeof(tgtIface), ifname);
+     if(!swl_str_matches(skname, ifname)) {
+         rc = wld_ap_hostapd_getRunIface(pAP, tgtIface, sizeof(tgtIface));
+-        ASSERT_TRUE(swl_rc_isOk(rc), rc, ME, "%s: fail to get running iface name (wpactl sk(%s)) rc(%d)", ifname, skname, rc);
++        if(!swl_rc_isOk(rc)) {
++            /* STATUS-DRIVER reports no "ifname" for a BSS that is already
++             * detached/migrated: fall back to this ctrl iface's own name
++             * instead of hard-failing and retrying the removal forever. */
++            SAH_TRACEZ_WARNING(ME, "%s: fail to get running iface name (wpactl sk(%s)) rc(%d); fallback to %s",
++                                ifname, skname, rc, ifname);
++            swl_str_copy(tgtIface, sizeof(tgtIface), ifname);
++        }
+     }
+     /* MLDUnit and the configured primary may already have changed. Address
+      * the running BSS by its actual interface and link ID, not its WLD alias.
+--- a/src/nl80211/wld_hostapd_cfgFile.c
++++ b/src/nl80211/wld_hostapd_cfgFile.c
+@@ -338,7 +338,16 @@
+     swl_chanspec_t tgtChspec = s_getCfgTgtChspec(pRad);
+ 
+     bool enableRad11be = wld_rad_is11beUsable(pRad);
+-    bool enableRad11bn = enableRad11be && wld_rad_checkEnabledRadStd(pRad, SWL_RADSTD_BN);
++    wld_mldLink_t* pApMldLink = wld_rad_getUsableApMldLink(pRad);
++    bool enableRad11bn;
++    if((pApMldLink != NULL) && (pApMldLink->pMld != NULL) && pApMldLink->pMld->bnEnabledSet) {
++        /* radio is an active MLO member: use the MLD group's agreed BN state so all
++         * member links present the same ieee80211bn value, as hostapd's own
++         * hostapd_mld_link_config_check() requires across MLD links. */
++        enableRad11bn = enableRad11be && pApMldLink->pMld->bnEnabled;
++    } else {
++        enableRad11bn = enableRad11be && wld_rad_checkEnabledRadStd(pRad, SWL_RADSTD_BN);
++    }
+     /*
+      * hostapd: Enabling HE is mandatory to enable EHT mode
+      * ref: https://git.w1.fi/cgit/hostap/commit/?id=8dcc2139ff8f9d767e46bc09276b55e33561cc35
+--- a/src/nl80211/wld_nl80211_core.c
++++ b/src/nl80211/wld_nl80211_core.c
+@@ -484,6 +484,7 @@ static swl_rc_ne s_handleReply(wld_nl802
+     // match sequence number with request ctx
+     nlRequest_t* pReq = s_findRequest(state, nlh->nlmsg_seq, nlh->nlmsg_pid);
+     ASSERTS_NOT_NULL(pReq, SWL_RC_CONTINUE, ME, "NULL");
++    pReq->timestamp = swl_time_getMonoSec();
+
+     swl_rc_ne rc = SWL_RC_OK;
+     void* msgData = nlmsg_data(nlh);
+--- a/src/nl80211/wld_rad_hostapd_api.c
++++ b/src/nl80211/wld_rad_hostapd_api.c
+@@ -527,6 +527,35 @@ swl_rc_ne wld_rad_hostapd_disable(T_Radi
+            (taking more than 1sec)
+  * Otherwise error code.
+  */
++/**
++ * @brief check whether an AP's BSS is genuinely loaded/live in hostapd
++ *
++ * wld_wpaCtrlInterface_isReady() alone only reflects ctrl-socket
++ * connectivity: a generic socket-dir rescan (eg wld_wpaCtrlMngr_checkAllIfaces())
++ * can reattach an AP's ctrl socket (eg the MBSSID Tx/anchor profile's, tied to
++ * the radio's always-present main interface) without that AP's own BSS/vdev
++ * ever having been (re)configured with a live channel on this radio. Cross-
++ * check the live kernel interface state so such a BSS is still treated as
++ * missing and gets re-added, instead of being silently skipped as "already
++ * loaded" while its own link never comes back up.
++ *
++ * @param pAP accesspoint
++ *
++ * @return true when the AP's BSS is ready AND has a live kernel channel
++ */
++static bool s_isApBssLive(T_AccessPoint* pAP) {
++    if(!wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface)) {
++        return false;
++    }
++    wld_nl80211_ifaceInfo_t liveIfaceInfo;
++    memset(&liveIfaceInfo, 0, sizeof(liveIfaceInfo));
++    if(!swl_rc_isOk(wld_nl80211_getInterfaceInfo(wld_nl80211_getSharedState(), pAP->index, &liveIfaceInfo)) ||
++       (liveIfaceInfo.chanSpec.ctrlFreq == 0)) {
++        return false;
++    }
++    return true;
++}
++
+ swl_rc_ne wld_rad_hostapd_addConf(T_Radio* pR) {
+     ASSERT_NOT_NULL(pR, SWL_RC_INVALID_PARAM, ME, "NULL");
+     wld_wpaCtrlInterface_t* pgIface = wld_secDmn_getGlobalCtrlIface(pR->hostapd);
+@@ -548,15 +577,14 @@ swl_rc_ne wld_rad_hostapd_addConf(T_Radi
+             continue;
+         }
+         nEnabledVaps++;
+-        if(!wld_wpaCtrlInterface_checkConnectionPath(pAP->wpaCtrlInterface)) {
++        if(!s_isApBssLive(pAP)) {
+             nMissingVaps++;
+         }
+     }
+     if((nEnabledVaps > 1) && (nMissingVaps < nEnabledVaps)) {
+         swl_rc_ne addRc = SWL_RC_OK;
+         wld_rad_forEachAp(pAP, pR) {
+-            if(!wld_ap_isEnabledWithRef(pAP) ||
+-               wld_wpaCtrlInterface_checkConnectionPath(pAP->wpaCtrlInterface)) {
++            if(!wld_ap_isEnabledWithRef(pAP) || s_isApBssLive(pAP)) {
+                 continue;
+             }
+             swl_rc_ne apRc = wld_ap_hostapd_addBssConf(pAP);
+--- a/src/wld_radio.c
++++ b/src/wld_radio.c
+@@ -5316,6 +5316,17 @@
+     return false;
+ }
+ 
++wld_mldLink_t* wld_rad_getUsableApMldLink(T_Radio* pRad) {
++    ASSERTS_NOT_NULL(pRad, NULL, ME, "NULL");
++    T_AccessPoint* pAP;
++    wld_rad_forEachAp(pAP, pRad) {
++        if((pAP->pSSID != NULL) && wld_mld_isLinkUsable(pAP->pSSID->pMldLink)) {
++            return pAP->pSSID->pMldLink;
++        }
++    }
++    return NULL;
++}
++
+ bool wld_rad_hasActiveApMldMultiLink(T_Radio* pRad) {
+     ASSERTS_NOT_NULL(pRad, false, ME, "NULL");
+     return wld_rad_hasActiveApMld(pRad, 2);

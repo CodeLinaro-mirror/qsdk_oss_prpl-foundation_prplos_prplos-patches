@@ -1,0 +1,211 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bahalya <bahalya@qti.qualcomm.com>
+Date: Fri, 4 Dec 2026 23:24:56 +0530
+Subject: [PATCH] mod-dmstats: map MulticastPacketsReceived, add ResetStats
+
+MulticastPacketsReceived: Stats.MulticastPacketsReceived had no source
+in StatsParameters[] and always read 0. NetDev Stats.Multicast is
+rtnl_link_stats64.multicast, which the kernel documents as "multicast
+packets received", so use it as the source for this parameter.
+Interfaces whose driver does not count received multicast (for example
+a PPP netdev) keep reporting 0.
+
+ResetStats: a running netdev's kernel counters cannot be cleared, so
+remember the counter values at reset time per Stats object and subtract
+them on read and describe. A value below the baseline means the netdev
+was recreated; the baseline is dropped then. The exported
+_ResetStats() is called by the owner of the Stats object (used by
+ip-manager).
+
+Tested on a board (eth0, br-lan): the data model counter follows NetDev
+Stats.Multicast and /proc/net/dev.
+
+Signed-off-by: bahalya <bahalya@qti.qualcomm.com>
+---
+ include_priv/mod_dmstats.h |   5 ++
+ src/stats-object_dm.c      | 101 ++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 105 insertions(+), 1 deletion(-)
+
+diff --git a/include_priv/mod_dmstats.h b/include_priv/mod_dmstats.h
+index 96aa3b5..d56601d 100644
+--- a/include_priv/mod_dmstats.h
++++ b/include_priv/mod_dmstats.h
+@@ -90,6 +90,11 @@ amxd_status_t _stats_object_describe(amxd_object_t* object,
+                                      amxc_var_t* const retval,
+                                      void* priv);
+ 
++amxd_status_t _ResetStats(amxd_object_t* object,
++                          amxd_function_t* func,
++                          amxc_var_t* args,
++                          amxc_var_t* ret);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/stats-object_dm.c b/src/stats-object_dm.c
+index 8f87dbf..47d4c3d 100644
+--- a/src/stats-object_dm.c
++++ b/src/stats-object_dm.c
+@@ -101,13 +101,62 @@ static StatsParameter_t StatsParameters[] = {
+     {"DiscardPacketsSent", AMXC_VAR_ID_UINT32, "", ""},
+     {"DiscardPacketsReceived", AMXC_VAR_ID_UINT32, "", ""},
+     {"MulticastPacketsSent", AMXC_VAR_ID_UINT64, "", ""},
+-    {"MulticastPacketsReceived", AMXC_VAR_ID_UINT64, "", ""},
++    {"MulticastPacketsReceived", AMXC_VAR_ID_UINT64, "Multicast", "netdev"},
+     {"BroadcastPacketsSent", AMXC_VAR_ID_UINT64, "", ""},
+     {"BroadcastPacketsReceived", AMXC_VAR_ID_UINT64, "", ""},
+     {"UnknownProtoPacketsReceived", AMXC_VAR_ID_UINT32, "", ""},
+     { NULL, 0, NULL, NULL}
+ };
+ 
++#define STATS_NR_PARAMS (sizeof(StatsParameters) / sizeof(StatsParameters[0]))
++
++/**
++ * Counter values at the moment the stats were last reset, per stats object.
++ * The kernel counters of a running netdev can not be cleared, so a reset is done by
++ * remembering the value and subtracting it on read.
++ */
++typedef struct {
++    amxc_htable_it_t it;
++    uint64_t base[STATS_NR_PARAMS];
++} stats_baseline_t;
++
++static amxc_htable_t baselines;
++static bool baselines_init = false;
++
++static char* stats_baseline_key(amxd_object_t* object) {
++    return amxd_object_get_path(object, AMXD_OBJECT_INDEXED | AMXD_OBJECT_TERMINATE);
++}
++
++static stats_baseline_t* stats_baseline_get(amxd_object_t* object) {
++    stats_baseline_t* bl = NULL;
++    char* key = NULL;
++    when_false(baselines_init, exit);
++    key = stats_baseline_key(object);
++    when_null(key, exit);
++    bl = (stats_baseline_t*) amxc_htable_it_get_data(amxc_htable_get(&baselines, key), stats_baseline_t, it);
++exit:
++    free(key);
++    return bl;
++}
++
++/**
++ * Subtract the baseline of the stats object. A value below the baseline means the netdev was
++ * recreated (counters restarted from 0): drop the baseline and report the raw value.
++ */
++static void stats_baseline_apply(stats_baseline_t* bl, int index, amxc_var_t* value) {
++    uint64_t val = 0;
++    when_null(bl, exit);
++    val = amxc_var_dyncast(uint64_t, value);
++    if(val >= bl->base[index]) {
++        val -= bl->base[index];
++    } else {
++        memset(bl->base, 0, sizeof(bl->base));
++    }
++    amxc_var_set(uint64_t, value, val);
++exit:
++    return;
++}
++
+ /**
+  * Get the iface name for the corresponding stats object
+  */
+@@ -170,6 +219,7 @@ amxd_status_t _stats_object_read(amxd_object_t* object,
+     amxc_string_t filter;
+     amxc_var_t param_descr;
+     amxc_var_t* stats = NULL;
++    stats_baseline_t* bl = NULL;
+     amxp_expr_t* expr = NULL;
+     amxp_expr_status_t expr_status = amxp_expr_status_ok;
+     bool valid_output = false;
+@@ -182,6 +232,7 @@ amxd_status_t _stats_object_read(amxd_object_t* object,
+     when_failed(status, exit);
+ 
+     stats = stats_netdev_values_get(object);
++    bl = stats_baseline_get(object);
+ 
+     if(amxc_string_get(&filter, 0) != NULL) {
+         when_failed(amxp_expr_new(&expr, amxc_string_get(&filter, 0)), exit);
+@@ -202,6 +253,7 @@ amxd_status_t _stats_object_read(amxd_object_t* object,
+             if((strcmp(StatsParameters[i].pname, "") != 0) && (stats != NULL)) {
+                 stat_val = amxc_var_get_key(stats, StatsParameters[i].pname, AMXC_VAR_FLAG_DEFAULT);
+                 amxc_var_take_it(stat_val);
++                stats_baseline_apply(bl, i, stat_val);
+                 amxc_var_set_key(retval, StatsParameters[i].name, stat_val, AMXC_VAR_FLAG_DEFAULT);
+                 amxc_var_cast(stat_val, StatsParameters[i].type);
+             } else {
+@@ -268,6 +320,7 @@ amxd_status_t _stats_object_describe(amxd_object_t* object,
+ 
+     amxd_status_t status = amxd_status_ok;
+     amxc_var_t* stats = NULL;
++    stats_baseline_t* bl = NULL;
+     amxc_var_t* params = NULL;
+ 
+     status = amxd_action_object_describe(object,
+@@ -281,6 +334,7 @@ amxd_status_t _stats_object_describe(amxd_object_t* object,
+ 
+     params = amxc_var_get_path(retval, "parameters", AMXC_VAR_FLAG_DEFAULT);
+     stats = stats_netdev_values_get(object);
++    bl = stats_baseline_get(object);
+ 
+     for(int i = 0; StatsParameters[i].name != NULL; i++) {
+         amxc_var_t* param_descr = amxc_var_add_key(amxc_htable_t,
+@@ -298,6 +352,7 @@ amxd_status_t _stats_object_describe(amxd_object_t* object,
+             amxc_var_t* stat_val = NULL;
+             stat_val = amxc_var_get_key(stats, StatsParameters[i].pname, AMXC_VAR_FLAG_DEFAULT);
+             amxc_var_take_it(stat_val);
++            stats_baseline_apply(bl, i, stat_val);
+             amxc_var_cast(stat_val, AMXC_VAR_ID_UINT32);
+             amxc_var_set_key(param_descr, "Value", stat_val, AMXC_VAR_FLAG_UPDATE);
+         }
+@@ -307,3 +362,47 @@ exit:
+     amxc_var_delete(&stats);
+     return status;
+ }
++
++/**
++ * Reset the stats of the object: remember the current counter values as the new zero point.
++ * Called by the owner of the object (for example when the interface is enabled again).
++ * Without readable netdev values the reset is a no-op that drops any old baseline.
++ */
++amxd_status_t _ResetStats(amxd_object_t* object,
++                          UNUSED amxd_function_t* func,
++                          UNUSED amxc_var_t* args,
++                          UNUSED amxc_var_t* ret) {
++    amxd_status_t status = amxd_status_unknown_error;
++    amxc_var_t* stats = NULL;
++    stats_baseline_t* bl = NULL;
++    char* key = NULL;
++
++    when_null(object, exit);
++    if(!baselines_init) {
++        amxc_htable_init(&baselines, 8);
++        baselines_init = true;
++    }
++    key = stats_baseline_key(object);
++    when_null(key, exit);
++
++    bl = stats_baseline_get(object);
++    if(bl == NULL) {
++        bl = (stats_baseline_t*) calloc(1, sizeof(stats_baseline_t));
++        when_null(bl, exit);
++        amxc_htable_insert(&baselines, key, &bl->it);
++    }
++    memset(bl->base, 0, sizeof(bl->base));
++
++    stats = stats_netdev_values_get(object);
++    for(int i = 0; (stats != NULL) && (StatsParameters[i].name != NULL); i++) {
++        if(strcmp(StatsParameters[i].pname, "") != 0) {
++            bl->base[i] = amxc_var_dyncast(uint64_t, amxc_var_get_key(stats, StatsParameters[i].pname, AMXC_VAR_FLAG_DEFAULT));
++        }
++    }
++    status = amxd_status_ok;
++
++exit:
++    amxc_var_delete(&stats);
++    free(key);
++    return status;
++}
+-- 
+2.43.0
+

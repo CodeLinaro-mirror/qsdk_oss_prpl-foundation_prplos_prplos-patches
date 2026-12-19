@@ -1,0 +1,141 @@
+From: Deepak Kumar <deepaku@qti.qualcomm.com>
+Date: Sat, 28 Nov 2026 00:00:00 +0530
+Subject: [PATCH] pwhm: decouple channel sync and WiFi8/MAPC capability sync
+ from radio identity sync
+
+syncData_Radio2OBJ() batches ~50 unrelated Radio fields - Name,
+BaseMACAddress, ChipsetVendor, Status, capability and channel fields,
+etc. - into a single local amxd_trans_t and applies them atomically.
+Any single failing action in that shared transaction aborts the whole
+thing and rolls back every other, perfectly valid field in it -
+including Name, BaseMACAddress and ChipsetVendor, which then stay
+permanently empty since this deferred sync only ever runs once per
+radio (scheduled via swla_delayExec_add(), no retry on failure). Two
+independent call sites were hitting this:
+
+1) wld_chanmgt_saveChanges() was called with that same shared trans, so
+   any rejection of the Channel write (e.g. the Channel validator
+   rejecting an invalid/not-yet-resolved channel value) aborted the
+   entire transaction.
+
+   wld_chanmgt_saveChanges() already supports running against its own
+   standalone transaction when passed a NULL trans (via
+   swla_trans_init()/swla_trans_finalize()), instead of chaining into a
+   caller-supplied one. Use that mode from syncData_Radio2OBJ() so a
+   Channel-specific rejection can no longer take down the rest of the
+   radio's identity/capability sync.
+
+2) s_writeCapabilities() unconditionally selects the
+   Capabilities.WiFi8APRole/WiFi8STARole/MAPC sub-objects and writes
+   Wi-Fi 8 (UHR) capability bits into them. These sub-objects only
+   exist when the underlying chip/driver reports Wi-Fi 8 support; on
+   radios without that support amxd_object_findf() returns NULL, and
+   amxd_trans_select_object() silently no-ops on a NULL object without
+   the caller checking its return value. The trans cursor is then left
+   on whatever sub-object was selected last, so the following
+   amxd_trans_set_bool() calls target the wrong object with unknown
+   parameter names, failing the shared transaction with "parameter not
+   found" - wiping out Name/BaseMACAddress/ChipsetVendor etc. just like
+   the Channel case above. Guard each WiFi8/MAPC block on the
+   sub-object actually existing.
+
+Signed-off-by: Deepak Kumar <deepaku@qti.qualcomm.com>
+---
+ src/wld_radio.c | 58 +++++++++++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 53 insertions(+), 5 deletions(-)
+
+--- a/src/wld_radio.c
++++ b/src/wld_radio.c
+@@ -2139,32 +2139,50 @@
+     s_writeWiFi7Cap(trans, amxd_object_findf(capObj, "WiFi7STARole"), &pR->cap.staCap7);
+     amxd_object_t* ap8Obj = amxd_object_findf(capObj, "WiFi8APRole");
+     amxd_object_t* sta8Obj = amxd_object_findf(capObj, "WiFi8STARole");
+-    amxd_trans_select_object(trans, ap8Obj);
+-    amxd_trans_set_bool(trans, "NPCAConfigurationSupport", pR->cap.apCap8.npcaConfigurationSupport);
+-    amxd_trans_set_bool(trans, "ELRRxSupport", pR->cap.apCap8.elrRxSupport);
+-    amxd_trans_set_bool(trans, "ELRTxSupport", pR->cap.apCap8.elrTxSupport);
+-    amxd_trans_set_bool(trans, "DRUSupport", pR->cap.apCap8.druSupport);
+-    amxd_trans_set_bool(trans, "SMDCapable", pR->cap.apCap8.smdCapable);
+-    amxd_trans_set_bool(trans, "SMDDLForwarding", pR->cap.apCap8.smdDlForwarding);
+-    amxd_trans_set_bool(trans, "PerSMDPTKSupport", pR->cap.apCap8.perSmdPtkSupport);
+-    amxd_trans_set_bool(trans, "PerAPPTKSupport", pR->cap.apCap8.perApPtkSupport);
+-    amxd_trans_set_bool(trans, "PerAPMACSAPSupport", pR->cap.apCap8.perApMacSapSupport);
+-    amxd_trans_set_bool(trans, "PerSMDMacSapSupport", pR->cap.apCap8.perSmdMacSapSupport);
+-    amxd_object_t* ap8MapcObj = amxd_object_findf(ap8Obj, "MAPC");
+-    amxd_trans_select_object(trans, ap8MapcObj);
+-    amxd_trans_set_bool(trans, "CoordinatedBFSupport", pR->cap.apCap8.coordinatedBfSupport);
+-    amxd_trans_set_bool(trans, "CoordinatedSRSupport", pR->cap.apCap8.coordinatedSrSupport);
+-    amxd_trans_set_bool(trans, "CoordinatedTDMASupport", pR->cap.apCap8.coordinatedTdmaSupport);
+-    amxd_trans_set_bool(trans, "CoordinatedRTWTSupport", pR->cap.apCap8.coordinatedRtwtSupport);
+-    amxd_trans_set_bool(trans, "CoordinatedCRSupport", pR->cap.apCap8.coordinatedCrSupport);
+-    amxd_trans_select_pathf(trans, ".^");
+-    amxd_trans_select_pathf(trans, ".^");
+-    amxd_trans_select_object(trans, sta8Obj);
+-    amxd_trans_set_bool(trans, "NPCAConfigurationSupport", pR->cap.staCap8.npcaConfigurationSupport);
+-    amxd_trans_set_bool(trans, "ELRRxSupport", pR->cap.staCap8.elrRxSupport);
+-    amxd_trans_set_bool(trans, "ELRTxSupport", pR->cap.staCap8.elrTxSupport);
+-    amxd_trans_set_bool(trans, "DRUSupport", pR->cap.staCap8.druSupport);
+-    amxd_trans_select_pathf(trans, ".^");
++    /*
++     * WiFi8APRole/WiFi8STARole/MAPC are only instantiated when the
++     * underlying chip/driver reports Wi-Fi 8 (UHR) support. On radios
++     * without that support these objects do not exist, so
++     * amxd_trans_select_object() silently no-ops (object == NULL) and
++     * the trans cursor is left on whatever sub-object was selected last.
++     * The amxd_trans_set_bool() calls that follow would then target that
++     * unrelated object with an unknown parameter name, which fails the
++     * whole shared transaction with "parameter not found" at apply time -
++     * wiping out Name/BaseMACAddress/ChipsetVendor etc. just like the
++     * Channel rollback case above. Guard each block on object existence.
++     */
++    if(ap8Obj != NULL) {
++        amxd_trans_select_object(trans, ap8Obj);
++        amxd_trans_set_bool(trans, "NPCAConfigurationSupport", pR->cap.apCap8.npcaConfigurationSupport);
++        amxd_trans_set_bool(trans, "ELRRxSupport", pR->cap.apCap8.elrRxSupport);
++        amxd_trans_set_bool(trans, "ELRTxSupport", pR->cap.apCap8.elrTxSupport);
++        amxd_trans_set_bool(trans, "DRUSupport", pR->cap.apCap8.druSupport);
++        amxd_trans_set_bool(trans, "SMDCapable", pR->cap.apCap8.smdCapable);
++        amxd_trans_set_bool(trans, "SMDDLForwarding", pR->cap.apCap8.smdDlForwarding);
++        amxd_trans_set_bool(trans, "PerSMDPTKSupport", pR->cap.apCap8.perSmdPtkSupport);
++        amxd_trans_set_bool(trans, "PerAPPTKSupport", pR->cap.apCap8.perApPtkSupport);
++        amxd_trans_set_bool(trans, "PerAPMACSAPSupport", pR->cap.apCap8.perApMacSapSupport);
++        amxd_trans_set_bool(trans, "PerSMDMacSapSupport", pR->cap.apCap8.perSmdMacSapSupport);
++        amxd_object_t* ap8MapcObj = amxd_object_findf(ap8Obj, "MAPC");
++        if(ap8MapcObj != NULL) {
++            amxd_trans_select_object(trans, ap8MapcObj);
++            amxd_trans_set_bool(trans, "CoordinatedBFSupport", pR->cap.apCap8.coordinatedBfSupport);
++            amxd_trans_set_bool(trans, "CoordinatedSRSupport", pR->cap.apCap8.coordinatedSrSupport);
++            amxd_trans_set_bool(trans, "CoordinatedTDMASupport", pR->cap.apCap8.coordinatedTdmaSupport);
++            amxd_trans_set_bool(trans, "CoordinatedRTWTSupport", pR->cap.apCap8.coordinatedRtwtSupport);
++            amxd_trans_set_bool(trans, "CoordinatedCRSupport", pR->cap.apCap8.coordinatedCrSupport);
++            amxd_trans_select_pathf(trans, ".^");
++        }
++        amxd_trans_select_pathf(trans, ".^");
++    }
++    if(sta8Obj != NULL) {
++        amxd_trans_select_object(trans, sta8Obj);
++        amxd_trans_set_bool(trans, "NPCAConfigurationSupport", pR->cap.staCap8.npcaConfigurationSupport);
++        amxd_trans_set_bool(trans, "ELRRxSupport", pR->cap.staCap8.elrRxSupport);
++        amxd_trans_set_bool(trans, "ELRTxSupport", pR->cap.staCap8.elrTxSupport);
++        amxd_trans_set_bool(trans, "DRUSupport", pR->cap.staCap8.druSupport);
++        amxd_trans_select_pathf(trans, ".^");
++    }
+ }
+
+ static void s_addInstance_oaf(void* priv _UNUSED, amxd_object_t* object, const amxc_var_t* const intialParamValues) {
+@@ -2484,7 +2502,14 @@
+         amxd_trans_set_bool(&trans, "ObssCoexistenceEnable", pR->obssCoexistenceEnabled);
+         amxd_trans_set_cstring_t(&trans, "ExtensionChannel", Rad_SupCExt[pR->extensionChannel]);
+         if(pR->channel) {
+-            wld_chanmgt_saveChanges(pR, &trans);
++            /*
++             * Use a standalone transaction (NULL) instead of the shared local
++             * trans: Channel is validated against the current possible-channels
++             * list, and a rejection here must not roll back the rest of this
++             * transaction's unrelated identity/capability fields (Name,
++             * BaseMACAddress, ChipsetVendor, ...).
++             */
++            wld_chanmgt_saveChanges(pR, NULL);
+             SAH_TRACEZ_INFO(ME, "updating oper class from syncData_Radio2OBJ");
+             wld_rad_updateOperatingClass(pR);
+         }

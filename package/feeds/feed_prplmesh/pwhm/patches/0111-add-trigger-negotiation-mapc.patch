@@ -141,7 +141,7 @@ Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
 +			}
 +
 +			/**
-+			 * Maximum number of coordinating APs (max_mapc_co_ap_peer).
++			 * Maximum number of coordinating APs (mapc_max_co_ap_peer).
 +			 * 0 = use hostapd default (12), nothing is written.
 +			 * Written to hostapd.conf when >0 and applied via SET at runtime.
 +			 */
@@ -279,7 +279,7 @@ Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
 +                /* Max coordinating APs (0 = hostapd default 12) */
 +                uint32_t maxCoAp = amxd_object_get_uint32_t(mapcObj, "MaxCoordinatingAPs", NULL);
 +                if(maxCoAp > 0) {
-+                    swl_mapCharFmt_addValInt32(vapConfigMap, "max_mapc_co_ap_peer", (int32_t) maxCoAp);
++                    swl_mapCharFmt_addValInt32(vapConfigMap, "mapc_max_co_ap_peer", (int32_t) maxCoAp);
 +                }
 +
 +                SAH_TRACEZ_INFO(ME, "%s: MAPC config written (cotdma=1)", pAP->alias);
