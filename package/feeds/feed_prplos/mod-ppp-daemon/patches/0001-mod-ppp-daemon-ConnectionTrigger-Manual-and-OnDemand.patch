@@ -1,0 +1,396 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bahalya <bahalya@qti.qualcomm.com>
+Date: Fri, 4 Dec 2026 23:24:57 +0530
+Subject: [PATCH] mod-ppp-daemon: ConnectionTrigger Manual and OnDemand, idle
+ and maxconnect
+
+ConnectionTrigger: AlwaysOn keeps the existing behaviour. Manual: pppd
+is not restarted after an unsolicited disconnect; Reset() starts it.
+OnDemand: pppd is started dormant (demand) and dials when traffic is
+seen.
+
+The ConnectionTrigger value is removed from the arguments before they
+are compared with the running ones, so setting it on a live session
+does not restart the session. The one-shot reset flag is also dropped
+from the stored options, otherwise any unchanged update-config after a
+Reset() restarts a healthy session.
+
+Idle and auto disconnect: IdleDisconnectTime becomes the pppd option
+'idle', AutoDisconnectTime becomes 'maxconnect'. Both are always
+passed, also when 0 (disabled): pppd runs inside the daemon and keeps
+option values between sessions, so leaving the option out would keep
+the old limit.
+
+Signed-off-by: bahalya <bahalya@qti.qualcomm.com>
+---
+ include_priv/ppp.h          |   1 +
+ include_priv/pppd_actions.h |   1 +
+ src/ppp.c                   |  12 +++
+ src/pppd_actions.c          | 173 +++++++++++++++++++++++++++++++-----
+ src/pppd_utils.c            |  18 ++++
+ 5 files changed, 183 insertions(+), 22 deletions(-)
+
+diff --git a/include_priv/ppp.h b/include_priv/ppp.h
+index a10880c..008a4ca 100644
+--- a/include_priv/ppp.h
++++ b/include_priv/ppp.h
+@@ -98,6 +98,7 @@ extern "C"
+ int update_config(const char* function_name, amxc_var_t* args, amxc_var_t* ret);
+ int ppp_get_input(const char* function_name, amxc_var_t* args, amxc_var_t* ret);
+ int ppp_handle_discovery(const char* function_name, amxc_var_t* args, amxc_var_t* ret);
++int ppp_handle_demand(const char* function_name, amxc_var_t* args, amxc_var_t* ret);
+ 
+ extern char* nic_name;             // e.g: eth0
+ extern char* interface_name;
+diff --git a/include_priv/pppd_actions.h b/include_priv/pppd_actions.h
+index 5de73f2..ba43c2b 100644
+--- a/include_priv/pppd_actions.h
++++ b/include_priv/pppd_actions.h
+@@ -58,6 +58,7 @@ int manage_process(amxc_var_t* args, bool reset);
+ void restart_timer_timeout(amxp_timer_t* t, void* data);
+ 
+ int pppd_handle_events(void);
++void pppd_handle_demand(void);
+ void handle_died_ppp(const char* const sig_name, const amxc_var_t* const data, void* priv);
+ 
+ #ifdef UNIT_TEST
+diff --git a/src/ppp.c b/src/ppp.c
+index 252d191..82f048e 100644
+--- a/src/ppp.c
++++ b/src/ppp.c
+@@ -160,6 +160,17 @@ int ppp_get_input(UNUSED const char* function_name,
+     return 0;
+ }
+ 
++/*
++ * Each time data is available on the loopback of a dormant (ConnectionTrigger=OnDemand) connection this function is called.
++ */
++int ppp_handle_demand(UNUSED const char* function_name,
++                      UNUSED amxc_var_t* args,
++                      UNUSED amxc_var_t* ret) {
++    calltimeout();
++    pppd_handle_demand();
++    return 0;
++}
++
+ /*
+  * Each time data is available on the discovery socket of the the pppd process this function is called.
+  */
+@@ -205,6 +216,7 @@ static AMXM_CONSTRUCTOR ppp_start(void) {
+     amxm_module_add_function(mod, "use-timers", use_timers);
+     amxm_module_add_function(mod, "get-input", ppp_get_input);
+     amxm_module_add_function(mod, "handle-discovery", ppp_handle_discovery);
++    amxm_module_add_function(mod, "handle-demand", ppp_handle_demand);
+ 
+     /* srand needed to seed time() in get_random_timeout_ms() */
+     srand(time(NULL));
+diff --git a/src/pppd_actions.c b/src/pppd_actions.c
+index eb07825..6dddd15 100644
+--- a/src/pppd_actions.c
++++ b/src/pppd_actions.c
+@@ -68,6 +68,8 @@
+ #include <pppd/fsm.h>
+ #include <pppd/ccp.h>
+ #include <pppd/lcp.h>
++#include <pppd/upap.h>
++#include <pppd/chap-new.h>
+ #include <pppd/magic.h>
+ #include <pppd/pathnames.h>
+ #include <pppd/generator.h>
+@@ -85,6 +87,10 @@ amxp_timer_t* restart_timer = NULL;
+ static bool restart_auth_failed_schema = true;
+ static amxc_var_t* restart_args = NULL;
+ static uint32_t restart_delay = 0;
++// True when ConnectionTrigger is "Manual": a connection that drops is not re-established automatically.
++static bool manual_trigger = false;
++// True when ConnectionTrigger is "OnDemand": pppd waits dormant for the first packet before it connects.
++static bool ondemand_trigger = false;
+ static char* lcp_echo_restart_delay = NULL;
+ 
+ /*
+@@ -123,6 +129,102 @@ exit:
+     return;
+ }
+ 
++/*
++ * Second half of the start sequence: discover a PPP server that we can connect to.
++ * Because the original pppd codebase is using blocking calls we created our own discovery mechanism.
++ * By adding the discovery file descriptor to the amx eventloop and only act when data is available we can make this process async.
++ * When the discovery is completed succesfully a custom hook (discovery_succeeded) is triggered to finalize the discovery phase.
++ */
++static void start_discovery(void) {
++    SAH_TRACEZ_IN(ME);
++    amxc_var_t fd_list;
++    amxc_var_init(&fd_list);
++    amxc_var_set_type(&fd_list, AMXC_VAR_ID_LIST);
++
++    discovery_fd = start_link(0, BLOCKING);
++    if(BLOCKING) {
++        blocking_mainloop();
++    } else {
++        amxc_var_add(fd_t, &fd_list, discovery_fd);
++        SAH_TRACEZ_INFO(ME, "Adding discovery_fd %d to amx eventloop", discovery_fd);
++        add_fds(&fd_list, "handle-discovery");
++        if(the_channel != NULL) {
++            the_channel->discovery();
++        }
++    }
++
++    amxc_var_clean(&fd_list);
++    SAH_TRACEZ_OUT(ME);
++}
++
++/*
++ * Dial-on-demand start: the same initialisation as init_connection() in the pppd library, but instead of
++ * busy-waiting for the first packet (which would block the event loop) the loopback fd of pppd is added
++ * to the amx eventloop. When a packet arrives, ppp_handle_demand() continues the start sequence.
++ * Returns true when the connection is waiting dormant, false when the normal start has to be used.
++ */
++static bool start_dormant(void) {
++    SAH_TRACEZ_IN(ME);
++    bool dormant = false;
++    amxc_var_t fd_list;
++    amxc_var_init(&fd_list);
++    amxc_var_set_type(&fd_list, AMXC_VAR_ID_LIST);
++
++    when_false(demand, exit);
++    when_true(do_callback, exit);
++
++    bundle_eof = 0;
++    bundle_terminating = 0;
++    listen_time = 0;
++    need_holdoff = 1;
++    devfd = -1;
++    status = EXIT_OK;
++    ++unsuccess;
++    doing_callback = do_callback;
++    do_callback = 0;
++
++    // Don't do anything until we see some activity.
++    new_phase(PHASE_DORMANT);
++    demand_unblock();
++    amxc_var_add(fd_t, &fd_list, ppp_dev_fd);
++    SAH_TRACEZ_INFO(ME, "Dormant, adding ppp_dev_fd %d to amx eventloop", ppp_dev_fd);
++    add_fds(&fd_list, "handle-demand");
++    dormant = true;
++
++exit:
++    amxc_var_clean(&fd_list);
++    SAH_TRACEZ_OUT(ME);
++    return dormant;
++}
++
++/*
++ * Called when the loopback fd of a dormant connection becomes readable.
++ * get_loop_output() returns true when a packet that should bring the link up was seen:
++ * stop waiting and continue with what init_connection() does after its wait loop.
++ */
++void pppd_handle_demand(void) {
++    SAH_TRACEZ_IN(ME);
++    when_false(current_phase == PHASE_DORMANT, exit);
++    when_false(get_loop_output() != 0, exit);
++
++    remove_all_fds();
++    demand_block();
++    SAH_TRACEZ_INFO(ME, "Traffic seen on the dormant connection, starting link");
++
++    get_time(getstarttime());
++    script_unsetenv((char*) "CONNECT_TIME");
++    script_unsetenv((char*) "BYTES_SENT");
++    script_unsetenv((char*) "BYTES_RCVD");
++    lcp_open(0);
++    upap_open(0);
++    chap_open(0);
++
++    start_discovery();
++
++exit:
++    SAH_TRACEZ_OUT(ME);
++}
++
+ /*
+  * Initialize the pppd process with the options stored in the variant.
+  */
+@@ -131,10 +233,10 @@ static int start(amxc_var_t* args) {
+     int rc = EXIT_OPTION_ERROR;
+     int nr_listening_fds = 0;
+     struct protent* protp = NULL;
+-    amxc_var_t fd_list;
+-    amxc_var_init(&fd_list);
+-    amxc_var_set_type(&fd_list, AMXC_VAR_ID_LIST);
++    amxc_var_t options;
++    amxc_var_t* reset_flag = NULL;
+ 
++    amxc_var_init(&options);
+     when_str_empty_trace(GET_CHAR(args, "ifname"), exit, ERROR, "ifname should be set");
+     when_str_empty_trace(GET_CHAR(args, "name"), exit, ERROR, "name should be set");
+     when_str_empty_trace(GET_CHAR(args, "auth_failed_interval"), exit, ERROR, "auth_failed_interval should be set");
+@@ -160,13 +262,24 @@ static int start(amxc_var_t* args) {
+     when_failed_trace(rc, exit, ERROR, "Failed to initialize pppd protocols");
+ 
+     progname = (char*) PROGNAME;
+-    rc = pppd_set_options(args);
++    amxc_var_copy(&options, args);
++    // pppd keeps the demand flag between starts; only the option below may turn it on.
++    demand = false;
++    if(ondemand_trigger) {
++        // Only in the copy: current_options must stay equal to the settings from the data model.
++        amxc_var_add_key(bool, &options, "demand", true);
++    }
++    rc = pppd_set_options(&options);
+     when_failed_trace(rc, exit, ERROR, "Failed to load pppd settings");
+ 
+     if(amxc_var_is_null(current_options)) {
+         amxc_var_new(&current_options);
+     }
+     amxc_var_copy(current_options, args);
++    // "reset" only says how this start came about (handle_died_ppp adds it for a Reset()). It is not a setting:
++    // left in current_options, the next unchanged update-config would look like new settings and restart a good session.
++    reset_flag = amxc_var_take_key(current_options, "reset");
++    amxc_var_delete(&reset_flag);
+ 
+     amxc_var_delete(&restart_args);
+     restart_args = NULL;
+@@ -187,29 +300,17 @@ static int start(amxc_var_t* args) {
+      */
+     signal(SIGPIPE, SIG_IGN);
+ 
++    if(start_dormant()) {
++        goto exit;
++    }
++
+     rc = init_connection(BLOCKING);
+     when_failed_trace(rc, exit, ERROR, "Failed to start connection");
+ 
+-    /*
+-     * One of the last steps in the init phase is to discover a PPP server that we can connect to.
+-     * Because the original pppd codebase is using blocking calls we created our own discovery mechanism.
+-     * By adding the discovery file descriptor to the amx eventloop and only act when data is available we can make this process async.
+-     * When the discovery is completed succesfully a custom hook (discovery_succeeded) is triggered to finalize the discovery phase.
+-     */
+-    discovery_fd = start_link(0, BLOCKING);
+-    if(BLOCKING) {
+-        blocking_mainloop();
+-    } else {
+-        amxc_var_add(fd_t, &fd_list, discovery_fd);
+-        SAH_TRACEZ_INFO(ME, "Adding discovery_fd %d to amx eventloop", discovery_fd);
+-        add_fds(&fd_list, "handle-discovery");
+-        if(the_channel != NULL) {
+-            the_channel->discovery();
+-        }
+-    }
++    start_discovery();
+ 
+ exit:
+-    amxc_var_clean(&fd_list);
++    amxc_var_clean(&options);
+     if(rc != 0) {
+         free(nic_name);
+         nic_name = NULL;
+@@ -277,6 +378,7 @@ int manage_process(amxc_var_t* args, bool reset) {
+     int res = 0;
+     int rc = 0;
+     const char* proto;
++    amxc_var_t* trigger = NULL;
+     bool enable = false;          // expected status of the pppd process as described in the new settings in args
+     bool new_parameters = false;  // are the new settings in args different from the one that are currently appplied?
+ 
+@@ -289,6 +391,21 @@ int manage_process(amxc_var_t* args, bool reset) {
+ 
+     enable = strcmp(proto, "pppoe") == 0;
+ 
++    /*
++     * ConnectionTrigger only decides whether a dropped connection is restarted (see handle_died_ppp).
++     * It is not a pppd option, so take it out of args: changing it must not look like new pppd
++     * settings, otherwise a working session would be torn down.
++     * A change of the trigger takes effect the next time pppd starts or dies; it does not restart a running session.
++     */
++    trigger = amxc_var_take_key(args, "connection_trigger");
++    if(trigger != NULL) {
++        // Restarts reuse the stored options, which no longer hold the trigger: only update it when it is given.
++        const char* value = GET_CHAR(trigger, NULL);
++        manual_trigger = (value != NULL) && (strcmp(value, "Manual") == 0);
++        ondemand_trigger = (value != NULL) && (strcmp(value, "OnDemand") == 0);
++        amxc_var_delete(&trigger);
++    }
++
+     rc = amxc_var_compare(args, current_options, &res);
+     when_failed(rc, exit);
+     new_parameters = (res != 0);
+@@ -392,11 +509,16 @@ void handle_died_ppp(UNUSED const char* const sig_name,
+     SAH_TRACEZ_IN(ME);
+     int start_delay_ms = 0;
+     int rv = -1;
++    bool unsolicited_death = false;
+ 
+     if(current_state == STATE_RESET) {
+         amxc_var_add_key(bool, restart_args, "reset", true);
+     }
+ 
++    // pppd went away on its own (peer, authentication, echo failure, discovery) while it was running.
++    // A stop, reset or settings change goes through another state and is always followed by a restart.
++    unsolicited_death = (current_state == STATE_STARTED);
++
+     set_state(STATE_DIED);
+ 
+     rv = cleanup_connection(BLOCKING);
+@@ -423,6 +545,13 @@ void handle_died_ppp(UNUSED const char* const sig_name,
+         goto exit;
+     }
+ 
++    if(manual_trigger && unsolicited_death) {
++        // ConnectionTrigger=Manual: stay disconnected until the user acts (Enable toggle, Reset(), or another trigger).
++        SAH_TRACEZ_INFO(ME, "ConnectionTrigger is Manual, not restarting pppd");
++        cleanup_state();
++        goto exit;
++    }
++
+     // Restart process
+     // In some situations we want to delay starting again.
+     switch(status) {
+diff --git a/src/pppd_utils.c b/src/pppd_utils.c
+index 890017f..d3ef9b2 100644
+--- a/src/pppd_utils.c
++++ b/src/pppd_utils.c
+@@ -276,6 +276,10 @@ int pppd_set_options(amxc_var_t* args) {
+     const char* auth_protocol = NULL;
+     bool ipv4 = false;
+     bool ipv6 = false;
++    uint32_t idle_disconnect_time = 0;
++    uint32_t auto_disconnect_time = 0;
++    char idle_buf[16] = "";
++    char auto_buf[16] = "";
+ 
+     struct wordlist* wordlist = NULL;
+     amxc_llist_init(&list);
+@@ -285,6 +289,8 @@ int pppd_set_options(amxc_var_t* args) {
+ 
+     ipv4 = GET_BOOL(args, "ipv4");
+     ipv6 = GET_BOOL(args, "ipv6");
++    idle_disconnect_time = GET_UINT32(args, "idle_disconnect_time");
++    auto_disconnect_time = GET_UINT32(args, "auto_disconnect_time");
+ 
+     SAFE_GET_CHAR(proto);
+     when_true(strcmp(proto, "none") == 0, exit);
+@@ -344,6 +350,18 @@ int pppd_set_options(amxc_var_t* args) {
+     pppd_add_option(&wordlist, "user", username);
+     pppd_add_option(&wordlist, "maxfail", "0");
+     pppd_add_option(&wordlist, "persist", NULL);
++    if(GET_BOOL(args, "demand")) {
++        // Dial-on-demand: pppd waits dormant until the first packet is sent (ConnectionTrigger=OnDemand).
++        pppd_add_option(&wordlist, "demand", NULL);
++    }
++    // IdleDisconnectTime: pppd closes the link after this many seconds without traffic (0 = never).
++    // AutoDisconnectTime: pppd closes the link this many seconds after it came up, used or not (0 = never).
++    // Always passed, also when 0: pppd runs inside the daemon and keeps option values between sessions,
++    // so leaving the option out would keep the old limit.
++    snprintf(idle_buf, sizeof(idle_buf), "%u", idle_disconnect_time);
++    pppd_add_option(&wordlist, "idle", idle_buf);
++    snprintf(auto_buf, sizeof(auto_buf), "%u", auto_disconnect_time);
++    pppd_add_option(&wordlist, "maxconnect", auto_buf);
+     pppd_add_option(&wordlist, "holdoff", "0");
+     pppd_add_option(&wordlist, "usepeerdns", NULL);
+     pppd_add_option(&wordlist, "nodefaultroute", NULL);
+-- 
+2.43.0
+

@@ -1,0 +1,124 @@
+From: Abhi Teja Cholleti <abhiteja.cholleti@example.com>
+Date: Thu, 10 Dec 2026 00:00:00 +0000
+Subject: [PATCH] pwhm: add IEEE80211vEnabled DM param, enable 11k by default, fix rrm_neighbor_report on BH VAP
+
+Signed-off-by: Abhi Teja Cholleti <abhiteja.cholleti@example.com>
+---
+ include/wld/wld.h                 |  1 +
+ odl/wld_accesspoint.odl           | 11 +++++++++++-
+ src/nl80211/wld_hostapd_cfgFile.c |  4 ++--
+ src/wld_accesspoint.c             | 33 +++++++++++++++++++++++++++++++++
+ src/wld_radio.c                   |  1 +
+ 5 files changed, 46 insertions(+), 3 deletions(-)
+
+--- a/odl/wld_accesspoint.odl
++++ b/odl/wld_accesspoint.odl
+@@ -331,6 +331,14 @@
+ 		 * @version 9.0
+ 		 */
+ 		%persistent bool IEEE80211kEnabled{
++			default true;
++		}
++
++		/**
++		 * Indicates whether IEEE 802.11v BSS Transition Management is enabled
++		 * on this access point.
++		 */
++		%persistent bool IEEE80211vEnabled{
+-			default false;
++			default true;
+ 		}
+
+--- a/include/wld/wld.h
++++ b/include/wld/wld.h
+@@ -1896,6 +1896,7 @@
+     int MaxStations;
+     uint16_t StaInactivityTimeout;
+     bool IEEE80211kEnable;
++    bool IEEE80211vEnable;
+     bool IEEE80211rEnable;
+     bool IEEE80211rFTOverDSEnable;
+     char NASIdentifier[NAS_IDENTIFIER_MAX_LEN]; /* NAS Identifier, unique per AP */
+--- a/src/wld_accesspoint.c
++++ b/src/wld_accesspoint.c
+@@ -679,6 +679,20 @@
+     SAH_TRACEZ_OUT(ME);
+ }
+
++static void s_set80211vEnabled_pwf(void* priv _UNUSED, amxd_object_t* object, amxd_param_t* param _UNUSED, const amxc_var_t* const newValue) {
++    SAH_TRACEZ_IN(ME);
++
++    T_AccessPoint* pAP = wld_ap_fromObj(object);
++    ASSERT_NOT_NULL(pAP, , ME, "INVALID");
++
++    bool enable = amxc_var_dyncast(bool, newValue);
++    SAH_TRACEZ_INFO(ME, "%s: setAp80211vEnable %d", pAP->alias, enable);
++    pAP->IEEE80211vEnable = enable;
++    wld_ap_doSync(pAP);
++
++    SAH_TRACEZ_OUT(ME);
++}
++
+ amxd_status_t _wld_ap_validateIEEE80211rEnabled_pvf(amxd_object_t* object _UNUSED,
+                                                     amxd_param_t* param _UNUSED,
+                                                     amxd_action_t reason _UNUSED,
+@@ -884,6 +898,7 @@
+         amxd_trans_set_bool(&trans, "IsolationEnable", pAP->clientIsolationEnable);
+
+         amxd_trans_set_bool(&trans, "IEEE80211kEnabled", pAP->IEEE80211kEnable);
++        amxd_trans_set_bool(&trans, "IEEE80211vEnabled", pAP->IEEE80211vEnable);
+
+         amxd_trans_set_bool(&trans, "WDSEnable", pAP->wdsEnable);
+
+@@ -1036,6 +1051,12 @@
+             commit = true;
+         }
+
++        tmp_bool = amxd_object_get_bool(object, "IEEE80211vEnabled", NULL);
++        if(pAP->IEEE80211vEnable != tmp_bool) {
++            pAP->IEEE80211vEnable = tmp_bool;
++            commit = true;
++        }
++
+         tmp_int32 = amxd_object_get_int32_t(object, "MaxAssociatedDevices", NULL);
+         if((tmp_int32 > 0) && (pAP->MaxStations != tmp_int32)) {
+             pAP->MaxStations = tmp_int32;
+@@ -3079,6 +3100,7 @@
+                   SWLA_DM_PARAM_HDLR("BridgeInterface", s_setBridgeInterface_pwf),
+                   SWLA_DM_PARAM_HDLR("DefaultDeviceType", s_setDefaultDeviceType_pwf),
+                   SWLA_DM_PARAM_HDLR("IEEE80211kEnabled", s_set80211kEnabled_pwf),
++                  SWLA_DM_PARAM_HDLR("IEEE80211vEnabled", s_set80211vEnabled_pwf),
+                   SWLA_DM_PARAM_HDLR("WDSEnable", s_setWDSEnable_pwf),
+                   SWLA_DM_PARAM_HDLR("MBOEnable", s_setMBOEnable_pwf),
+                   SWLA_DM_PARAM_HDLR("MBOAssocDisallowReason", s_setMBOAssocDisallowReason_pwf),
+--- a/src/nl80211/wld_hostapd_cfgFile.c
++++ b/src/nl80211/wld_hostapd_cfgFile.c
+@@ -1215,8 +1215,7 @@
+     }
+     swl_mapCharFmt_addValInt32(vapConfigMap, "uapsd_advertisement_enabled", pAP->UAPSDCapability && pAP->UAPSDEnable);
+     swl_mapCharFmt_addValInt32(vapConfigMap, "interworking", pAP->cfg11u.interworkingEnable);
+-    //Temporarily disabled : triggering station disconnection
+-    swl_mapChar_add(vapConfigMap, "#bss_transition", "1");
++    swl_mapCharFmt_addValInt32(vapConfigMap, "bss_transition", pAP->IEEE80211vEnable);
+     swl_mapChar_add(vapConfigMap, "notify_mgmt_frames", "1");
+     if(pAP->transitionDisable != 0) {
+         swl_mapCharFmt_addValInt32(vapConfigMap, "transition_disable", pAP->transitionDisable);
+@@ -1224,7 +1223,7 @@
+
+     bool isIEEE80211k = pAP->IEEE80211kEnable && pRad->IEEE80211kSupported;
+     // Enable neighbor report via radio measurements
+-    swl_mapCharFmt_addValInt32(vapConfigMap, "rrm_neighbor_report", isIEEE80211k && pAP->SSIDAdvertisementEnabled);
++    swl_mapCharFmt_addValInt32(vapConfigMap, "rrm_neighbor_report", isIEEE80211k);
+     // Enable beacon report via radio measurements
+     swl_mapCharFmt_addValInt32(vapConfigMap, "rrm_beacon_report", isIEEE80211k);
+     // set rnr is supported by hostapd
+--- a/src/wld_radio.c
++++ b/src/wld_radio.c
+@@ -2703,6 +2703,7 @@
+     {TPH_BOOL, "WMMEnable", TPH_INT32, offsetof(T_AccessPoint, WMMEnable)},
+     {TPH_BOOL, "UAPSDEnable", TPH_INT32, offsetof(T_AccessPoint, UAPSDEnable)},
+     {TPH_BOOL, "IEEE80211kEnabled", TPH_BOOL, offsetof(T_AccessPoint, IEEE80211kEnable)},
++    {TPH_BOOL, "IEEE80211vEnabled", TPH_BOOL, offsetof(T_AccessPoint, IEEE80211vEnable)},
+     {TPH_STR, "Security.WEPKey", TPH_STR, offsetof(T_AccessPoint, WEPKey)},
+     {TPH_STR, "Security.PreSharedKey", TPH_STR, offsetof(T_AccessPoint, preSharedKey)},
+     {TPH_STR, "Security.KeyPassPhrase", TPH_STR, offsetof(T_AccessPoint, keyPassPhrase)},

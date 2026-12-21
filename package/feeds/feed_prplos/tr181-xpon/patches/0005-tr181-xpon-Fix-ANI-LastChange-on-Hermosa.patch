@@ -1,0 +1,68 @@
+From: rajanaga <rajanaga@qti.qualcomm.com>
+Subject: [PATCH] tr181-xpon: Fix ANI LastChange on Hermosa
+
+_ani_lastchange_on_read() only parses /proc/trex/gpon/onu, which does not
+exist on Hermosa (ipq52xx), so ANI.LastChange always reads 0.
+
+Try /proc/pon/<gpon|xgpon>/onu first and parse its
+"state:O5(0x10) 26696.48s ago" line. The mode is taken from the PONMode
+parameter of the ANI. If that file cannot be opened, fall back to
+/proc/trex/gpon/onu, so other platforms are unaffected.
+
+Signed-off-by: rajanaga <rajanaga@qti.qualcomm.com>
+---
+ src/dm_actions.c | 16 +++++++++++++---
+ 1 file changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/src/dm_actions.c b/src/dm_actions.c
+index a50fdbf..96c1a72 100644
+--- a/src/dm_actions.c
++++ b/src/dm_actions.c
+@@ -398,10 +398,11 @@ exit:
+   * Called if a LastChange parameter is read for ANI objects.
+   *
+   * This mimics the HAL logic: reads the state timestamp from /proc/trex/gpon/onu
++  * or from /proc/pon/<gpon|xgpon>/onu on Hermosa
+   *
+   * @return amxd_status_ok (=0) upon success
+ */
+-amxd_status_t _ani_lastchange_on_read(UNUSED amxd_object_t* const object,
++amxd_status_t _ani_lastchange_on_read(amxd_object_t* const object,
+                                        UNUSED amxd_param_t* const param,
+                                        amxd_action_t reason,
+                                        UNUSED const amxc_var_t* const args,
+@@ -411,6 +412,8 @@ amxd_status_t _ani_lastchange_on_read(UNUSED amxd_object_t* const object,
+      uint32_t last_change_value = 0;
+      FILE* fp = NULL;
+      char line[512] = {0};
++     char onu_state_file[32] = {0};
++     char* pon_mode = NULL;
+ 
+      if(reason != action_param_read) {
+          SAH_TRACEZ_WARNING(ME, "wrong reason, expected action_param_read(%d) got %d",
+@@ -419,7 +422,15 @@ amxd_status_t _ani_lastchange_on_read(UNUSED amxd_object_t* const object,
+          goto exit;
+      }
+ 
+-    fp = fopen("/proc/trex/gpon/onu", "r");
++    pon_mode = amxd_object_get_cstring_t(object, "PONMode", NULL);
++    snprintf(onu_state_file, sizeof(onu_state_file), "/proc/pon/%s/onu",
++             (pon_mode != NULL && strcmp(pon_mode, "G-PON") == 0) ? "gpon" : "xgpon");
++    free(pon_mode);
++    fp = fopen(onu_state_file, "r");
++    if(fp == NULL) {
++        snprintf(onu_state_file, sizeof(onu_state_file), "/proc/trex/gpon/onu");
++        fp = fopen(onu_state_file, "r");
++    }
+     if(fp != NULL) {
+         while(fgets(line, sizeof(line), fp) != NULL) {
+             char* pos = strstr(line, ONU_STATE_PREFIX);
+@@ -444,7 +455,7 @@ amxd_status_t _ani_lastchange_on_read(UNUSED amxd_object_t* const object,
+         }
+         fclose(fp);
+     } else {
+-        SAH_TRACEZ_WARNING(ME, "Failed to open /proc/trex/gpon/onu");
++        SAH_TRACEZ_WARNING(ME, "Failed to open %s", onu_state_file);
+     }
+ 
+      rv = amxd_status_ok;

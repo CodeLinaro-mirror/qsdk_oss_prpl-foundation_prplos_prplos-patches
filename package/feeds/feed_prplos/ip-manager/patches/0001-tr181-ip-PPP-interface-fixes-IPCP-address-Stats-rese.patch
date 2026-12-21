@@ -1,0 +1,629 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bahalya <bahalya@qti.qualcomm.com>
+Date: Fri, 4 Dec 2026 23:24:54 +0530
+Subject: [PATCH] tr181-ip: PPP interface fixes (IPCP address, Stats reset,
+ IPv6Enable)
+
+Three changes for an IP.Interface on top of a PPP interface.
+
+IPv4Address: the address is assigned by IPCP, so no entry existed in
+IPv4Address. Create the entry from the negotiated address and fill the
+peer, keep it equal to the kernel address across PPP resets, remove
+address and traffic when IP.Enable goes to false and restore address
+with peer when it goes back to true. Requires the netdev change that
+adds the optional Peer argument.
+
+Stats: TR-181 says the Stats are reset when Enable goes from false to
+true. Enable false clears IP.Name and true sets it again, so reset in
+handle_new_netdevname() when a non-empty name is set. Uses the new
+ResetStats() of mod-dmstats.
+
+IPv6Enable: it had no effect on the kernel for a PPP netdev. Write
+disable_ipv6 when IPv6Enable changes, apply it again after a PPP
+reconnect (IPv6CP may or may not have cleared it, depending on
+IPv6CPEnable), and keep it correct when IP.Enable is toggled or
+ToggleIPv6() is called. Writing disable_ipv6=1 also removes the
+link-local address, which only pppd creates, so remember it when
+disabling and put it back when enabling on the same netdev.
+
+Signed-off-by: bahalya <bahalya@qti.qualcomm.com>
+---
+ include_priv/ip_manager_interface.h      |   6 +-
+ mod-ipm-netlink/include_priv/mod_utils.h |   2 +-
+ mod-ipm-netlink/src/mod_ipm_netlink.c    |  13 +-
+ mod-ipm-netlink/src/mod_ipm_utils.c      |   6 +-
+ odl/ip-manager-interface.odl             |   5 +
+ src/ip_manager_interface.c               | 340 ++++++++++++++++++++++-
+ src/ip_manager_netdev.c                  |   1 +
+ src/ipv4_utils.c                         |  10 +
+ 8 files changed, 363 insertions(+), 20 deletions(-)
+
+diff --git a/include_priv/ip_manager_interface.h b/include_priv/ip_manager_interface.h
+index 1e64de1..e894347 100644
+--- a/include_priv/ip_manager_interface.h
++++ b/include_priv/ip_manager_interface.h
+@@ -77,6 +77,8 @@ typedef struct _ip_intf_info {
+     netmodel_query_t* mtu_name_query;
+     char* mtu_intf_name;
+     uint32_t old_mtu;
++    int ppp_ifindex;                                        // PPP: ifindex of the netdev on which disable_ipv6=1 was last written (0 = none)
++    char ppp_lla[48];                                       // PPP: link-local address that write removed (empty = none)
+ } ip_intf_info_t;
+ 
+ typedef struct {
+@@ -124,6 +126,7 @@ void handle_new_netdevname(ip_intf_info_t* intf, const char* new_name);
+ int nm_open_netdevname_query(amxd_object_t* intf_obj);
+ 
+ bool netdev_name_known(amxd_object_t* intf_obj);
++void ipv6_enforce_disabled_on_ppp(amxd_object_t* intf_obj);
+ 
+ int toggle_ip_flags_nm(ip_intf_info_t* intf, const char* flags, bool set);
+ 
+diff --git a/mod-ipm-netlink/include_priv/mod_utils.h b/mod-ipm-netlink/include_priv/mod_utils.h
+index 24227bb..d9fd15c 100644
+--- a/mod-ipm-netlink/include_priv/mod_utils.h
++++ b/mod-ipm-netlink/include_priv/mod_utils.h
+@@ -63,7 +63,7 @@ extern "C"
+ #define str_empty(x) ((x == NULL) || (*x == '\0'))
+ 
+ int mask_to_prefix_length(const char* mask, bool mandatory);
+-int netdev_call_rpc(const char* method, bool ipv4, const char* ifname, const char* ip_addr, int prefixlen, const char* old_ip_addr, int old_prefixlen, amxc_var_t* ret);
++int netdev_call_rpc(const char* method, bool ipv4, const char* ifname, const char* ip_addr, int prefixlen, const char* old_ip_addr, int old_prefixlen, const char* peer, amxc_var_t* ret);
+ int proc_file_read(const char* dir_name, const char* ifname, const char* file_name);
+ int proc_file_write(const char* dir_name, const char* ifname, const char* file_name, const int val);
+ int sys_file_write(const char* ifname, const char* file_name, const int val);
+diff --git a/mod-ipm-netlink/src/mod_ipm_netlink.c b/mod-ipm-netlink/src/mod_ipm_netlink.c
+index 1312b17..ccda8a7 100644
+--- a/mod-ipm-netlink/src/mod_ipm_netlink.c
++++ b/mod-ipm-netlink/src/mod_ipm_netlink.c
+@@ -82,6 +82,7 @@ static int mod_update_ipv4address(UNUSED const char* function_name,
+     const char* old_ip_addr = GET_CHAR(params, "OldIPAddress");
+     const char* subnetmask = GETP_CHAR(params, "parameters.SubnetMask");
+     const char* old_subnetmask = GET_CHAR(params, "OldSubnetMask");
++    const char* peer = GETP_CHAR(params, "parameters.Peer");
+     int prefixlen = -1;
+     int old_prefixlen = -1;
+ 
+@@ -93,11 +94,11 @@ static int mod_update_ipv4address(UNUSED const char* function_name,
+ 
+     if(!str_empty(old_ip_addr) && (old_prefixlen != 0)) {
+         SAH_TRACEZ_INFO(ME, "Update the IP on interface '%s' from '%s/%d' to '%s/%d'", ifname, old_ip_addr, old_prefixlen, ip_addr, prefixlen);
+-        rv = netdev_call_rpc(IP_UPDATE, true, ifname, ip_addr, prefixlen, old_ip_addr, old_prefixlen, ret);
++        rv = netdev_call_rpc(IP_UPDATE, true, ifname, ip_addr, prefixlen, old_ip_addr, old_prefixlen, peer, ret);
+         when_failed_trace(rv, exit, ERROR, "Failed to update from '%s/%d' to '%s/%d'", old_ip_addr, old_prefixlen, ip_addr, prefixlen);
+     } else {
+         SAH_TRACEZ_INFO(ME, "Add the IP '%s/%d' on interface '%s'", ip_addr, prefixlen, ifname);
+-        rv = netdev_call_rpc(IP_ADD, true, ifname, ip_addr, prefixlen, NULL, 0, ret);
++        rv = netdev_call_rpc(IP_ADD, true, ifname, ip_addr, prefixlen, NULL, 0, peer, ret);
+         when_failed_trace(rv, exit, ERROR, "Failed to add '%s/%d'", ip_addr, prefixlen);
+     }
+ 
+@@ -122,7 +123,7 @@ static int mod_delete_ipv4address(UNUSED const char* function_name,
+ 
+     prefixlen = mask_to_prefix_length(subnetmask, true);
+ 
+-    rv = netdev_call_rpc(IP_DELETE, true, ifname, ip_addr, prefixlen, NULL, 0, ret);
++    rv = netdev_call_rpc(IP_DELETE, true, ifname, ip_addr, prefixlen, NULL, 0, NULL, ret);
+ 
+ exit:
+     SAH_TRACEZ_OUT(ME);
+@@ -143,10 +144,10 @@ static int mod_update_ipv6address(UNUSED const char* function_name,
+     when_str_empty_trace(ip_addr, exit, INFO, "No IPv6 address provided");
+ 
+     if(!str_empty(old_ip_addr)) {
+-        rv = netdev_call_rpc(IP_UPDATE, false, ifname, ip_addr, prefixlen, old_ip_addr, prefixlen, ret);
++        rv = netdev_call_rpc(IP_UPDATE, false, ifname, ip_addr, prefixlen, old_ip_addr, prefixlen, NULL, ret);
+         when_failed_trace(rv, exit, ERROR, "Failed to update from '%s/%d' to '%s/%d'", old_ip_addr, prefixlen, ip_addr, prefixlen);
+     } else {
+-        rv = netdev_call_rpc(IP_ADD, false, ifname, ip_addr, prefixlen, NULL, 0, ret);
++        rv = netdev_call_rpc(IP_ADD, false, ifname, ip_addr, prefixlen, NULL, 0, NULL, ret);
+         when_failed_trace(rv, exit, ERROR, "Failed to add '%s/%d'", ip_addr, prefixlen);
+     }
+ 
+@@ -167,7 +168,7 @@ static int mod_delete_ipv6address(UNUSED const char* function_name,
+     when_str_empty_trace(ifname, exit, INFO, "No interface name provided");
+     when_str_empty_trace(ip_addr, exit, INFO, "No IPv6 address provided");
+ 
+-    rv = netdev_call_rpc(IP_DELETE, false, ifname, ip_addr, prefixlen, NULL, 0, ret);
++    rv = netdev_call_rpc(IP_DELETE, false, ifname, ip_addr, prefixlen, NULL, 0, NULL, ret);
+ 
+ exit:
+     SAH_TRACEZ_OUT(ME);
+diff --git a/mod-ipm-netlink/src/mod_ipm_utils.c b/mod-ipm-netlink/src/mod_ipm_utils.c
+index 465092c..79e9097 100644
+--- a/mod-ipm-netlink/src/mod_ipm_utils.c
++++ b/mod-ipm-netlink/src/mod_ipm_utils.c
+@@ -142,7 +142,7 @@ exit:
+     return prefixlen;
+ }
+ 
+-int netdev_call_rpc(const char* method, bool ipv4, const char* ifname, const char* ip_addr, int prefixlen, const char* old_ip_addr, int old_prefixlen, amxc_var_t* ret) {
++int netdev_call_rpc(const char* method, bool ipv4, const char* ifname, const char* ip_addr, int prefixlen, const char* old_ip_addr, int old_prefixlen, const char* peer, amxc_var_t* ret) {
+     SAH_TRACEZ_IN(ME);
+     int rv = -1;
+     amxb_bus_ctx_t* ctx = amxb_be_who_has("NetDev.");
+@@ -163,6 +163,10 @@ int netdev_call_rpc(const char* method, bool ipv4, const char* ifname, const cha
+     amxc_var_add_key(uint32_t, &netdev_args, "PrefixLen", prefixlen);
+     amxc_var_add_key(bool, &netdev_args, "IPv4", ipv4);
+ 
++    if(!str_empty(peer)) {
++        amxc_var_add_key(cstring_t, &netdev_args, "Peer", peer);
++    }
++
+     if(!str_empty(old_ip_addr)) {
+         amxc_var_add_key(cstring_t, &netdev_args, "OldIPAddress", old_ip_addr);
+         amxc_var_add_key(uint32_t, &netdev_args, "OldPrefixLen", old_prefixlen);
+diff --git a/odl/ip-manager-interface.odl b/odl/ip-manager-interface.odl
+index b6796ba..3f72960 100644
+--- a/odl/ip-manager-interface.odl
++++ b/odl/ip-manager-interface.odl
+@@ -258,6 +258,11 @@
+              * @version 1.0
+              */
+             object Stats {
++                /**
++                 * Use the current counter values as the new zero point of the Stats parameters.
++                 * Called when the interface is enabled again or gets a new netdev.
++                 */
++                %protected void ResetStats();
+                 on action read call stats_object_read;
+                 on action list call stats_object_list;
+                 on action describe call stats_object_describe;
+diff --git a/src/ip_manager_interface.c b/src/ip_manager_interface.c
+index 0d892f6..71f485a 100644
+--- a/src/ip_manager_interface.c
++++ b/src/ip_manager_interface.c
+@@ -53,6 +53,8 @@
+ ****************************************************************************/
+ 
+ #include <string.h>
++#include <stdio.h>
++#include <arpa/inet.h>
+ 
+ #include <amxc/amxc.h>
+ #include <amxc/amxc_macros.h>
+@@ -64,6 +66,8 @@
+ #include <debug/sahtrace.h>
+ #include <debug/sahtrace_macros.h>
+ 
++#include <netmodel/client.h>
++
+ #include "ip_manager_controller.h"
+ #include "ipv4_addresses.h"
+ #include "ipv6_utils.h"
+@@ -94,6 +98,7 @@ static int toggle_ipv4_on_interface(amxd_object_t* templ, amxd_object_t* intf_ob
+ static int toggle_ipv6_on_interface(amxd_object_t* templ, amxd_object_t* intf_obj, void* priv);
+ static void ipv4_toggle_addresses(amxd_object_t* intf_obj, bool enable);
+ static bool ipv6_toggle_addresses(amxd_object_t* intf_obj, bool enable);
++static bool ipv6_toggle_addresses_internal(amxd_object_t* intf_obj, bool enable, bool apply_on_ppp);
+ static void ipv6_toggle_prefixes(amxd_object_t* intf_obj, bool enable);
+ 
+ /*
+@@ -663,6 +668,285 @@ exit:
+     return rv;
+ }
+ 
++static void stats_reset(amxd_object_t* intf_obj) {
++    amxd_object_t* stats = amxd_object_get_child(intf_obj, "Stats");
++    amxc_var_t args;
++    amxc_var_t ret;
++
++    amxc_var_init(&args);
++    amxc_var_init(&ret);
++    when_null(stats, exit);
++    amxc_var_set_type(&args, AMXC_VAR_ID_HTABLE);
++    if(amxd_object_invoke_function(stats, "ResetStats", &args, &ret) != amxd_status_ok) {
++        SAH_TRACEZ_WARNING(ME, "Could not reset the Stats of '%s'", amxd_object_get_name(intf_obj, AMXD_OBJECT_NAMED));
++    }
++exit:
++    amxc_var_clean(&args);
++    amxc_var_clean(&ret);
++}
++
++/*
++   A PPP session gets its address from IPCP, installed by pppd itself. Make sure the interface has an
++   IPv4Address entry of type IPCP that mirrors it (TR-181: entries are auto-created for IPCP), otherwise
++   the address is not owned by the data model and IP.Enable can not take it away.
++ */
++static void ipv4_sync_ipcp_address(amxd_object_t* intf_obj, amxd_object_t* addr_obj) {
++    amxd_trans_t* trans = NULL;
++    char* path = amxd_object_get_path(intf_obj, AMXD_OBJECT_INDEXED | AMXD_OBJECT_TERMINATE);
++    amxc_var_t* local = NULL;
++    amxc_var_t* remote = NULL;
++    const char* ip = NULL;
++    const char* peer = NULL;
++    char* cur = amxd_object_get_value(cstring_t, addr_obj, "IPAddress", NULL);
++
++    local = netmodel_getFirstParameter(path, "LocalIPAddress", "ppp", netmodel_traverse_down);
++    remote = netmodel_getFirstParameter(path, "RemoteIPAddress", "ppp", netmodel_traverse_down);
++    ip = str_empty(GET_CHAR(local, NULL)) ? "" : GET_CHAR(local, NULL);
++    peer = str_empty(GET_CHAR(remote, NULL)) ? "" : GET_CHAR(remote, NULL);
++    SAH_TRACEZ_WARNING(ME, "IPCP entry of '%s': entry='%s' session='%s' peer='%s'", intf_obj->name, cur == NULL ? "" : cur, ip, peer);
++    if((cur == NULL) || (strcmp(cur, ip) != 0)) {
++        // Peer is a protected read-only parameter: use the transaction of ip-manager
++        trans = ip_manager_trans_create(addr_obj);
++        amxd_trans_set_value(cstring_t, trans, "IPAddress", ip);
++        amxd_trans_set_value(cstring_t, trans, "Peer", peer);
++        if(ip_manager_trans_apply(trans) != amxd_status_ok) {
++            SAH_TRACEZ_ERROR(ME, "Failed to update the IPCP entry of '%s'", intf_obj->name);
++        }
++    }
++    amxc_var_delete(&local);
++    amxc_var_delete(&remote);
++    free(cur);
++    free(path);
++}
++
++static void ipv4_ensure_ipcp_address(amxd_object_t* intf_obj) {
++    SAH_TRACEZ_IN(ME);
++    amxd_trans_t trans;
++    amxd_object_t* ipv4_obj = NULL;
++    amxd_object_t* ipcp_obj = NULL;
++    const char* ll = NULL;
++    bool found = false;
++
++    amxd_trans_init(&trans);
++    when_null_trace(intf_obj, exit, ERROR, "Interface object can not be NULL");
++
++    ll = GET_CHAR(amxd_object_get_param_value(intf_obj, "LowerLayers"), NULL);
++    when_false(intf_get_lowerlayer_type(ll) == INTF_TYPE_PPP, exit);
++
++    ipv4_obj = amxd_object_get_child(intf_obj, "IPv4Address");
++    when_null_trace(ipv4_obj, exit, ERROR, "No IPv4Address template on '%s'", intf_obj->name);
++    amxd_object_for_each(instance, it, ipv4_obj) {
++        amxd_object_t* inst = amxc_container_of(it, amxd_object_t, it);
++        char* type = amxd_object_get_value(cstring_t, inst, "AddressingType", NULL);
++        found = (type != NULL) && (strcmp(type, "IPCP") == 0);
++        free(type);
++        if(found) {
++            ipcp_obj = inst;
++            break;
++        }
++    }
++    if(found) {
++        // A persisted entry may hold the address of an earlier session: bring it in line with the
++        // session before the addresses are enabled, otherwise the stale address is added to the netdev
++        ipv4_sync_ipcp_address(intf_obj, ipcp_obj);
++        goto exit;
++    }
++
++    SAH_TRACEZ_INFO(ME, "Adding IPCP IPv4Address to PPP interface '%s'", intf_obj->name);
++    amxd_trans_select_object(&trans, ipv4_obj);
++    amxd_trans_add_inst(&trans, 0, NULL);
++    amxd_trans_set_value(cstring_t, &trans, "AddressingType", "IPCP");
++    amxd_trans_set_value(bool, &trans, "Enable", true);
++    when_failed_trace(amxd_trans_apply(&trans, ip_manager_get_dm()), exit, ERROR,
++                      "Failed to add IPCP IPv4Address to '%s'", intf_obj->name);
++
++exit:
++    amxd_trans_clean(&trans);
++    SAH_TRACEZ_OUT(ME);
++}
++
++static int netdev_ifindex(const char* name) {
++    char path[128];
++    int idx = 0;
++    FILE* f = NULL;
++
++    when_str_empty(name, exit);
++    snprintf(path, sizeof(path), "/sys/class/net/%s/ifindex", name);
++    f = fopen(path, "r");
++    when_null(f, exit);
++    if(fscanf(f, "%d", &idx) != 1) {
++        idx = 0;
++    }
++    fclose(f);
++
++exit:
++    return idx;
++}
++
++/*
++ * Link-local address of a netdev, read from /proc/net/if_inet6 (hex address, ifindex, prefix length, scope, flags, name).
++ * Writes the text form to out and returns true when there is one.
++ */
++static bool netdev_get_lla(const char* name, char* out, size_t len) {
++    bool found = false;
++    char line[256];
++    FILE* f = fopen("/proc/net/if_inet6", "r");
++
++    when_null(f, exit);
++    while(!found && (fgets(line, sizeof(line), f) != NULL)) {
++        char hex[33] = "";
++        char dev[32] = "";
++        unsigned int idx = 0, plen = 0, scope = 0, flags = 0;
++        struct in6_addr a;
++        int i = 0;
++
++        if(sscanf(line, "%32s %x %x %x %x %31s", hex, &idx, &plen, &scope, &flags, dev) != 6) {
++            continue;
++        }
++        if((scope != 0x20) || (strcmp(dev, name) != 0)) {
++            continue;
++        }
++        for(i = 0; i < 16; i++) {
++            unsigned int b = 0;
++            if(sscanf(hex + 2 * i, "%2x", &b) != 1) {
++                break;
++            }
++            a.s6_addr[i] = (unsigned char) b;
++        }
++        found = (i == 16) && (inet_ntop(AF_INET6, &a, out, len) != NULL);
++    }
++    fclose(f);
++
++exit:
++    return found;
++}
++
++/*
++ * Writing disable_ipv6=1 removes every address of a PPP netdev, including the link-local one that only pppd
++ * (IPv6CP) creates. Remember it, with the ifindex of the netdev it belonged to, so that it can be put back
++ * when IPv6 is enabled again on the same netdev.
++ */
++static void ppp_remember_lla(amxd_object_t* intf_obj) {
++    ip_intf_info_t* intf = (ip_intf_info_t*) intf_obj->priv;
++    int idx = 0;
++
++    when_null(intf, exit);
++    when_str_empty(intf->intf_name, exit);
++    idx = netdev_ifindex(intf->intf_name);
++    when_false(idx > 0, exit);
++    if(idx != intf->ppp_ifindex) {
++        intf->ppp_lla[0] = '\0';
++    }
++    intf->ppp_ifindex = idx;
++    // keep what was remembered when the netdev has no link-local address (already removed by an earlier disable)
++    netdev_get_lla(intf->intf_name, intf->ppp_lla, sizeof(intf->ppp_lla));
++
++exit:
++    return;
++}
++
++/* True when the netdev is the one on which disable_ipv6=1 was written: pppd will not run IPv6CP again for it. */
++static bool ppp_netdev_unchanged(ip_intf_info_t* intf, const char* name) {
++    int idx = netdev_ifindex(name);
++
++    return (intf != NULL) && (idx > 0) && (idx == intf->ppp_ifindex);
++}
++
++/* Put back the link-local address removed by a disable on this same netdev, unless it has one again. */
++static void ppp_restore_lla(amxd_object_t* intf_obj) {
++    ip_intf_info_t* intf = (ip_intf_info_t*) intf_obj->priv;
++    char cur[48] = "";
++    amxc_var_t args;
++    amxc_var_t ret;
++    amxc_var_t* params = NULL;
++
++    amxc_var_init(&args);
++    amxc_var_init(&ret);
++
++    when_null(intf, exit);
++    when_str_empty(intf->intf_name, exit);
++    when_str_empty(intf->ppp_lla, exit);
++    when_false(netdev_ifindex(intf->intf_name) == intf->ppp_ifindex, exit);
++    when_true(netdev_get_lla(intf->intf_name, cur, sizeof(cur)), exit);
++
++    amxc_var_set_type(&args, AMXC_VAR_ID_HTABLE);
++    amxc_var_add_key(cstring_t, &args, "ifname", intf->intf_name);
++    amxc_var_add_key(uint32_t, &args, "PrefixLength", 128);
++    params = amxc_var_add_key(amxc_htable_t, &args, "parameters", NULL);
++    amxc_var_add_key(cstring_t, params, "IPAddress", intf->ppp_lla);
++    SAH_TRACEZ_INFO(ME, "Restoring link-local address '%s' on '%s'", intf->ppp_lla, intf->intf_name);
++    when_failed_trace(cfgctrlr_execute_function(NULL, "update-ipv6address", &args, &ret), exit, WARNING,
++                      "Failed to restore link-local address '%s' on '%s'", intf->ppp_lla, intf->intf_name);
++
++exit:
++    amxc_var_clean(&ret);
++    amxc_var_clean(&args);
++}
++
++/*
++ * True when the PPP interface below intf_obj negotiates IPv6CP. pppd then clears disable_ipv6 itself when
++ * IPv6CP comes up. If the setting can not be read this counts as true, so pppd stays in charge.
++ */
++static bool ppp_ipv6cp_enabled(amxd_object_t* intf_obj) {
++    SAH_TRACEZ_IN(ME);
++    bool enabled = true;
++    const char* ll = GET_CHAR(amxd_object_get_param_value(intf_obj, "LowerLayers"), NULL);
++    amxc_string_t path;
++    amxc_var_t ret;
++    amxc_var_t* params = NULL;
++    amxb_bus_ctx_t* ctx = NULL;
++
++    amxc_string_init(&path, 0);
++    amxc_var_init(&ret);
++
++    when_str_empty(ll, exit);
++    amxc_string_setf(&path, "%s%sIPv6CPEnable", ll, ll[strlen(ll) - 1] == '.' ? "" : ".");
++    ctx = amxb_be_who_has(amxc_string_get(&path, 0));
++    when_null_trace(ctx, exit, WARNING, "No bus context for '%s'", amxc_string_get(&path, 0));
++    when_failed_trace(amxb_get(ctx, amxc_string_get(&path, 0), 0, &ret, 3), exit, WARNING,
++                      "Failed to read '%s'", amxc_string_get(&path, 0));
++
++    params = amxc_var_get_first(GETI_ARG(&ret, 0));
++    if((params != NULL) && (GET_ARG(params, "IPv6CPEnable") != NULL)) {
++        enabled = GET_BOOL(params, "IPv6CPEnable");
++    }
++
++exit:
++    amxc_var_clean(&ret);
++    amxc_string_clean(&path);
++    SAH_TRACEZ_OUT(ME);
++    return enabled;
++}
++
++/*
++ * A PPP netdev starts with the system default for disable_ipv6 and nothing but pppd (IPv6CP) clears it.
++ * Without IPv6CP, IPv6Enable=true would leave the interface disabled in the kernel, so write it here.
++ */
++static bool ppp_ipv6_set_by_ip_manager(amxd_object_t* intf_obj) {
++    const char* ll = GET_CHAR(amxd_object_get_param_value(intf_obj, "LowerLayers"), NULL);
++
++    return (intf_get_lowerlayer_type(ll) == INTF_TYPE_PPP) && !ppp_ipv6cp_enabled(intf_obj);
++}
++
++/*
++ * pppd writes disable_ipv6 itself when IPv6CP comes up (sif6up: 1, then 0), after the write done when the netdev
++ * appeared. When the data model says IPv6 is disabled, that write must not win: called when an IPv6 address
++ * (pppd's link-local) is added to the netdev, it writes disable_ipv6=1 again, which also removes that address.
++ * Does nothing for interfaces that are not PPP and when IPv6 is enabled.
++ */
++void ipv6_enforce_disabled_on_ppp(amxd_object_t* intf_obj) {
++    SAH_TRACEZ_IN(ME);
++    const char* ll = NULL;
++
++    when_null(intf_obj, exit);
++    ll = GET_CHAR(amxd_object_get_param_value(intf_obj, "LowerLayers"), NULL);
++    when_false(intf_get_lowerlayer_type(ll) == INTF_TYPE_PPP, exit);
++    ipv6_toggle_addresses(intf_obj, true);
++
++exit:
++    SAH_TRACEZ_OUT(ME);
++}
++
+ void handle_new_netdevname(ip_intf_info_t* intf, const char* new_name) {
+     SAH_TRACEZ_IN(ME);
+ 
+@@ -702,6 +986,11 @@ void handle_new_netdevname(ip_intf_info_t* intf, const char* new_name) {
+     // set name in DM
+     ip_interface_set_name(intf->obj, new_name);
+ 
++    // TR-181: the Stats are reset when the interface is enabled again (or gets a new netdev)
++    if(!str_empty(new_name)) {
++        stats_reset(intf->obj);
++    }
++
+     // The current name will always be empty at this point (was empty or we just cleared it)
+     // If the new name is not empty -> set it and add the IPs
+     if(!str_empty(new_name)) {
+@@ -714,10 +1003,12 @@ void handle_new_netdevname(ip_intf_info_t* intf, const char* new_name) {
+         ip_manager_intf_set_status(intf->obj, STATUS_UP);
+         // Do not set the IP addresses when status_down
+         ip_address_open_subscriptions(intf->obj, new_name);
++        // PPP: make sure the IPCP address is represented in the data model
++        ipv4_ensure_ipcp_address(intf->obj);
+         // set IP addresses
+         ipv4_toggle_addresses(intf->obj, true);
+         ipv6_toggle_prefixes(intf->obj, true); // Enable the prefixes before the IPv6Addresses
+-        ipv6_toggle_addresses(intf->obj, true);
++        ipv6_toggle_addresses_internal(intf->obj, true, ppp_ipv6_set_by_ip_manager(intf->obj) || ppp_netdev_unchanged(intf, new_name));
+         toggle_ip_flags_nm(intf, NULL, true);
+         set_neigh_config(intf->obj, IPv4);
+         set_neigh_config(intf->obj, IPv6);
+@@ -867,13 +1158,21 @@ exit:
+     SAH_TRACEZ_OUT(ME);
+ }
+ 
+-static bool ipv6_toggle_addresses(amxd_object_t* intf_obj, bool enable) {
++/*
++ * apply_on_ppp: also write the controller setting (disable_ipv6) on a PPP interface when enabling.
++ * Automatic callers leave it false, so pppd stays in charge of IPv6 on the PPP link when the
++ * netdev appears or the link comes up (HOP-6714). An explicit IPv6Enable change sets it, otherwise
++ * enabling after a disable would never clear disable_ipv6 on the PPP netdev.
++ * Disabling is always applied: writing disable_ipv6=1 cannot lose an address that should be there.
++ */
++static bool ipv6_toggle_addresses_internal(amxd_object_t* intf_obj, bool enable, bool apply_on_ppp) {
+     SAH_TRACEZ_IN(ME);
+     int rv = -1;
+     amxd_object_t* ipv6_obj = NULL;
+     amxc_var_t ctrlr_args;
+     amxc_var_t ret;
+     bool combined_enable = false;
++    bool is_ppp = false;
+     const char* type = NULL;
+ 
+     amxc_var_init(&ctrlr_args);
+@@ -897,16 +1196,24 @@ static bool ipv6_toggle_addresses(amxd_object_t* intf_obj, bool enable) {
+         }
+     }
+ 
+-    if(enable) {
+-        type = GET_CHAR(&ctrlr_args, "Type");
++    type = GET_CHAR(&ctrlr_args, "Type");
++    if(combined_enable && !apply_on_ppp) {
+         when_str_empty_trace(type, exit, ERROR, "No interface type known for interface '%s'", intf_obj->name);
+-        when_true_trace(strcmp(type, INTF_TYPE_STR_PPP) == 0, exit, INFO, "Skipping toggle IPv6 on ppp interface '%s'", intf_obj->name);
++        when_true_trace(strcmp(type, INTF_TYPE_STR_PPP) == 0, exit, INFO, "Skipping enabling IPv6 on ppp interface '%s'", intf_obj->name);
++    }
++    is_ppp = (type != NULL) && (strcmp(type, INTF_TYPE_STR_PPP) == 0);
++    if(!combined_enable && is_ppp) {
++        ppp_remember_lla(intf_obj);
+     }
+ 
+     rv = cfgctrlr_execute_function(NULL, "toggle-ipv6", &ctrlr_args, &ret);
+     when_true_trace(rv == 1, exit, INFO, "Insufficient data provided to 'toggle-ipv6'");
+     when_failed_trace(rv, exit, ERROR, "Error returned by 'toggle-ipv6'");
+ 
++    if(combined_enable && is_ppp) {
++        ppp_restore_lla(intf_obj);
++    }
++
+     if(combined_enable) { // Enabling IPv6, enable the addresses who are enabled themselves
+         amxd_object_for_each(instance, it, ipv6_obj) {
+             amxd_object_t* instance = amxc_container_of(it, amxd_object_t, it);
+@@ -922,6 +1229,10 @@ exit:
+     return combined_enable;
+ }
+ 
++static bool ipv6_toggle_addresses(amxd_object_t* intf_obj, bool enable) {
++    return ipv6_toggle_addresses_internal(intf_obj, enable, false);
++}
++
+ static void ipv6_toggle_prefixes(amxd_object_t* intf_obj, bool enable) {
+     SAH_TRACEZ_IN(ME);
+     amxd_object_t* prefix_tmpl_obj = NULL;
+@@ -1204,7 +1515,7 @@ static int toggle_ipv6_on_interface(UNUSED amxd_object_t* templ,
+     }
+     if(enable) {
+         ipv6_toggle_prefixes(instance, enable);
+-        ipv6_toggle_addresses(instance, enable);
++        ipv6_toggle_addresses_internal(instance, enable, true);
+     } else {
+         ipv6_toggle_addresses(instance, enable);
+         ipv6_toggle_prefixes(instance, enable);
+@@ -1332,7 +1643,7 @@ amxd_status_t _ToggleIPv6(amxd_object_t* intf,
+     ipv6_toggle_addresses(intf, false);
+     ipv6_toggle_prefixes(intf, false);
+     ipv6_toggle_prefixes(intf, true);
+-    ipv6_toggle_addresses(intf, true);
++    ipv6_toggle_addresses_internal(intf, true, true);
+ 
+ exit:
+     SAH_TRACEZ_OUT(ME);
+diff --git a/src/ip_manager_netdev.c b/src/ip_manager_netdev.c
+index 853e973..e8fbc3a 100644
+--- a/src/ip_manager_netdev.c
++++ b/src/ip_manager_netdev.c
+@@ -430,6 +430,7 @@ static void netdev_link_ipv6addr_instance_event_cb(UNUSED const char* const sig_
+             handle_netdev_addr_remove(&matching_instances);
+         }
+         handle_netdev_addr_add(intf_obj, data, address, intf_name);
++        ipv6_enforce_disabled_on_ppp(intf_obj);
+     } else {
+         handle_netdev_addr_remove(&matching_instances);
+     }
+diff --git a/src/ipv4_utils.c b/src/ipv4_utils.c
+index 27f9778..81de2a8 100644
+--- a/src/ipv4_utils.c
++++ b/src/ipv4_utils.c
+@@ -92,6 +92,16 @@ static void nm_ipcpv4_address_cb(UNUSED const char* sig_name,
+     amxd_trans_set_value(cstring_t, trans, "IPAddress", ip_addr);
+     amxd_trans_set_value(cstring_t, trans, "SubnetMask", "255.255.255.255");
+ 
++    // pppd installs its address with the remote end as peer; keep it when the address is (re)applied
++    if(!str_empty(ip_addr)) {
++        char* path = amxd_object_get_path(addr_info->intf_obj, AMXD_OBJECT_INDEXED | AMXD_OBJECT_TERMINATE);
++        amxc_var_t* remote = netmodel_getFirstParameter(path, "RemoteIPAddress", PPP_FLAG, netmodel_traverse_down);
++        const char* peer = GET_CHAR(remote, NULL);
++        amxd_trans_set_value(cstring_t, trans, "Peer", str_empty(peer) ? "" : peer);
++        amxc_var_delete(&remote);
++        free(path);
++    }
++
+     if(netdev_name_known(addr_info->intf_obj) && !str_empty(ip_addr)) {
+         int rv = subscribe_if_added_to_netdev(addr_info->intf_obj, addr_info->addr_obj, ip_addr, IP_VERSION_4);
+         when_failed_trace(rv, exit, ERROR, "Failed to subscribe on parameter changes");
+-- 
+2.43.0
+

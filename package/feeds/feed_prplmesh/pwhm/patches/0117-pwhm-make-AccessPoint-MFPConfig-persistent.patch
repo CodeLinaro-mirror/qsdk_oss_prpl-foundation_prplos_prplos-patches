@@ -1,0 +1,40 @@
+From 53fa7b300bbefc3e8fe8dd3febf9a2432dfef593 Mon Sep 17 00:00:00 2001
+From: Aishwarya Madake <amadake@qti.qualcomm.com>
+Date: Fri, 4 Dec 2026 14:45:48 +0530
+Subject: [PATCH] pwhm: align AccessPoint Security.MFPConfig with security mode
+
+MFPConfig was never aligned with the enabled security mode: it stayed
+"Disabled" in the datamodel, while hostapd applies the effective value
+(swl_security_getTargetMfpMode).
+
+Align the stored value with what is really applied for the current mode
+using swl_security_getTargetMfpMode: WPA3-Personal/OWE -> Required,
+WPA3 transition -> Optional or Required (Disabled is promoted to Optional),
+WPA2 modes keep the configured value. Done on every ModeEnabled
+evaluation, including when the mode is unchanged (e.g. the 6GHz default WPA3-Personal
+loaded at boot), so the datamodel reflects the CPE configuration.
+
+Signed-off-by: Aishwarya Madake <amadake@qti.qualcomm.com>
+---
+ src/ApMgt/wld_ap_security.c |    8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/ApMgt/wld_ap_security.c b/src/ApMgt/wld_ap_security.c
+index bb162d1..e6a2d77 100644
+--- a/src/ApMgt/wld_ap_security.c
++++ b/src/ApMgt/wld_ap_security.c
+@@ -377,6 +377,14 @@ static void s_setModeEnabled_pwf(void* priv _UNUSED, amxd_object_t* object, amxd
+     if(finalModeId != modeId) {
+         swl_typeCharPtr_commitObjectParam(object, amxd_param_get_name(param), (char*) finalModeStr);
+     }
++    /* align MFPConfig with the mode in use, even if the mode is unchanged (e.g. default mode loaded at boot) */
++    swl_security_mfpMode_e mfpTarget = swl_security_getTargetMfpMode(finalModeId, pAP->mfpConfig);
++    if(mfpTarget != pAP->mfpConfig) {
++        SAH_TRACEZ_INFO(ME, "%s: align MFPConfig %s -> %s", pAP->alias,
++                        swl_security_mfpModeToString(pAP->mfpConfig), swl_security_mfpModeToString(mfpTarget));
++        pAP->mfpConfig = mfpTarget;
++        swl_typeCharPtr_commitObjectParam(object, "MFPConfig", (char*) swl_security_mfpModeToString(mfpTarget));
++    }
+     bool mrsnoSubModeChanged = (finalModeId == SWL_SECURITY_APMODE_WPA3_P_CM) &&
+                                (mrsnoSubMode != pAP->mrsnoSubMode);
+     if((finalModeId == pAP->secModeEnabled) && !mrsnoSubModeChanged) {
