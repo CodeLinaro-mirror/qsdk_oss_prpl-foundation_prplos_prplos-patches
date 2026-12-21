@@ -101,42 +101,47 @@ Signed-off-by: Kartheek E <karte@qti.qualcomm.com>
 
 --- a/src/Plugin/wifiGen_rad.c
 +++ b/src/Plugin/wifiGen_rad.c
-@@ -677,6 +677,38 @@
+@@ -727,6 +727,36 @@
                      pRad->Name, pRad->stationMonitorOffChannelSupported,
                      wiphyInfo.suppCmds.remainOnChannel);
  
 +    const wld_nl80211_bandDef_t* pUhrBand = &wiphyInfo.bands[pRad->operatingFrequencyBand];
-+    /* UHR masks mirror include/linux/ieee80211-uhr.h. */
-+#define IEEE80211_UHR_MAC_CAP0_NPCA_SUPP 0x10
-+#define IEEE80211_UHR_MAC_CAP4_CO_BF_SUPP 0x40
-+#define IEEE80211_UHR_MAC_CAP4_CO_SR_SUPP 0x80
-+#define IEEE80211_UHR_PHY_CAP0_ELR_TX_SUPP 0x40
-+#define IEEE80211_UHR_PHY_CAP0_ELR_RX_SUPP 0x80
-+#define IEEE80211_UHR_PHY_CAP2_CO_BF_JOINT_SND_SUPP 0x04
-+#define IEEE80211_UHR_PHY_CAP2_CO_SR_MODE1_SUPP 0x20
-+#define IEEE80211_UHR_PHY_CAP2_CO_SR_MODE2_SUPP 0x40
-+#define IEEE80211_UHR_PHY_CAP2_DRU_DBW20_PBW20_SUPP 0x80
 +#define ATH12K_MAPC_CAP_COTDMA_SUPPORT BIT(2)
-+    const uint8_t* uhrApMac = pUhrBand->uhrMacCapabilities[WLD_WIPHY_IFTYPE_AP];
-+    const uint8_t* uhrApPhy = pUhrBand->uhrPhyCapabilities[WLD_WIPHY_IFTYPE_AP];
-+    const uint8_t* uhrStaMac = pUhrBand->uhrMacCapabilities[WLD_WIPHY_IFTYPE_STATION];
-+    const uint8_t* uhrStaPhy = pUhrBand->uhrPhyCapabilities[WLD_WIPHY_IFTYPE_STATION];
-+    bool apNpca = pUhrBand->uhrSupported[WLD_WIPHY_IFTYPE_AP] && ((uhrApMac[0] & IEEE80211_UHR_MAC_CAP0_NPCA_SUPP) != 0);
-+    bool staNpca = pUhrBand->uhrSupported[WLD_WIPHY_IFTYPE_STATION] && ((uhrStaMac[0] & IEEE80211_UHR_MAC_CAP0_NPCA_SUPP) != 0);
-+    bool apDru = pUhrBand->uhrSupported[WLD_WIPHY_IFTYPE_AP] && ((uhrApPhy[2] & IEEE80211_UHR_PHY_CAP2_DRU_DBW20_PBW20_SUPP) || uhrApPhy[3]);
-+    bool staDru = pUhrBand->uhrSupported[WLD_WIPHY_IFTYPE_STATION] && ((uhrStaPhy[2] & IEEE80211_UHR_PHY_CAP2_DRU_DBW20_PBW20_SUPP) || uhrStaPhy[3]);
-+    pRad->cap.apCap8.npcaConfigurationSupport = apNpca;
-+    pRad->cap.staCap8.npcaConfigurationSupport = staNpca;
-+    pRad->cap.apCap8.elrRxSupport = pUhrBand->uhrSupported[WLD_WIPHY_IFTYPE_AP] && ((uhrApPhy[0] & IEEE80211_UHR_PHY_CAP0_ELR_RX_SUPP) != 0);
-+    pRad->cap.apCap8.elrTxSupport = pUhrBand->uhrSupported[WLD_WIPHY_IFTYPE_AP] && ((uhrApPhy[0] & IEEE80211_UHR_PHY_CAP0_ELR_TX_SUPP) != 0);
-+    pRad->cap.staCap8.elrRxSupport = pUhrBand->uhrSupported[WLD_WIPHY_IFTYPE_STATION] && ((uhrStaPhy[0] & IEEE80211_UHR_PHY_CAP0_ELR_RX_SUPP) != 0);
-+    pRad->cap.staCap8.elrTxSupport = pUhrBand->uhrSupported[WLD_WIPHY_IFTYPE_STATION] && ((uhrStaPhy[0] & IEEE80211_UHR_PHY_CAP0_ELR_TX_SUPP) != 0);
-+    pRad->cap.apCap8.druSupport = apDru;
-+    pRad->cap.staCap8.druSupport = staDru;
-+    pRad->cap.apCap8.coordinatedBfSupport = pUhrBand->uhrSupported[WLD_WIPHY_IFTYPE_AP] && ((uhrApMac[4] & IEEE80211_UHR_MAC_CAP4_CO_BF_SUPP) != 0 || (uhrApPhy[2] & IEEE80211_UHR_PHY_CAP2_CO_BF_JOINT_SND_SUPP) != 0);
-+    pRad->cap.apCap8.coordinatedSrSupport = pUhrBand->uhrSupported[WLD_WIPHY_IFTYPE_AP] && ((uhrApMac[4] & IEEE80211_UHR_MAC_CAP4_CO_SR_SUPP) != 0 || (uhrApPhy[2] & (IEEE80211_UHR_PHY_CAP2_CO_SR_MODE1_SUPP | IEEE80211_UHR_PHY_CAP2_CO_SR_MODE2_SUPP)) != 0);
++    const swl_80211_uhrMacCapInfo_t* uhrApMac = &pUhrBand->uhrMacCapsByRole[WLD_WIPHY_IFTYPE_AP];
++    const swl_80211_uhrPhyCapInfo_t* uhrApPhy = &pUhrBand->uhrPhyCapsByRole[WLD_WIPHY_IFTYPE_AP];
++    const swl_80211_uhrMacCapInfo_t* uhrStaMac = &pUhrBand->uhrMacCapsByRole[WLD_WIPHY_IFTYPE_STATION];
++    const swl_80211_uhrPhyCapInfo_t* uhrStaPhy = &pUhrBand->uhrPhyCapsByRole[WLD_WIPHY_IFTYPE_STATION];
++    bool apUhrSupported = pUhrBand->uhrSupported[WLD_WIPHY_IFTYPE_AP];
++    bool staUhrSupported = pUhrBand->uhrSupported[WLD_WIPHY_IFTYPE_STATION];
++    pRad->cap.apCap8.npcaConfigurationSupport = apUhrSupported && uhrApMac->npcaSupport;
++    pRad->cap.staCap8.npcaConfigurationSupport = staUhrSupported && uhrStaMac->npcaSupport;
++    pRad->cap.apCap8.elrRxSupport = apUhrSupported && uhrApPhy->elrRxSupport;
++    pRad->cap.apCap8.elrTxSupport = apUhrSupported && uhrApPhy->elrTxSupport;
++    pRad->cap.staCap8.elrRxSupport = staUhrSupported && uhrStaPhy->elrRxSupport;
++    pRad->cap.staCap8.elrTxSupport = staUhrSupported && uhrStaPhy->elrTxSupport;
++    pRad->cap.apCap8.druSupport = apUhrSupported &&
++        (uhrApPhy->druDbw20InPbw20MhzSupport || uhrApPhy->druDbw40InPbw40MhzSupport ||
++         uhrApPhy->druDbw80InPbw80MhzSupport || uhrApPhy->druDbw80InPbw160MhzSupport ||
++         uhrApPhy->druDbw80InPbw320MhzSupport || uhrApPhy->druDbw20InPbwGe80MhzSupport ||
++         uhrApPhy->druDbw40InPbwGe80MhzSupport || uhrApPhy->druDbw60InPbwGe80MhzSupport ||
++         uhrApPhy->druRruHybridModeSupport);
++    pRad->cap.staCap8.druSupport = staUhrSupported &&
++        (uhrStaPhy->druDbw20InPbw20MhzSupport || uhrStaPhy->druDbw40InPbw40MhzSupport ||
++         uhrStaPhy->druDbw80InPbw80MhzSupport || uhrStaPhy->druDbw80InPbw160MhzSupport ||
++         uhrStaPhy->druDbw80InPbw320MhzSupport || uhrStaPhy->druDbw20InPbwGe80MhzSupport ||
++         uhrStaPhy->druDbw40InPbwGe80MhzSupport || uhrStaPhy->druDbw60InPbwGe80MhzSupport ||
++         uhrStaPhy->druRruHybridModeSupport);
++    pRad->cap.apCap8.coordinatedBfSupport = apUhrSupported && (uhrApMac->coBfSupport || uhrApPhy->coBfJointSoundingSupport);
++    pRad->cap.apCap8.coordinatedSrSupport = apUhrSupported && (uhrApMac->coSrSupport || uhrApPhy->coSrMode1Support || uhrApPhy->coSrMode2Support);
 +    pRad->cap.apCap8.coordinatedTdmaSupport = (wiphyInfo.mapcHwCapabilities & ATH12K_MAPC_CAP_COTDMA_SUPPORT) != 0;
 +
+     /* By default, set mscsSupported/scsSupported to false.
+      * Vendor-specific mfn_wrad_supports should detect and set these if supported.
+      * Do not enable here: let vendor manage these capabilities.
+      */
+     pRad->cap.mscsSupported = false;
+     pRad->cap.scsSupported = false;
+
      if(wiphyInfo.suppMlo && (pOperBand->radStdsMask & M_SWL_RADSTD_BE)) {
          wld_mldMgr_t* pMldMgr = pRad->vendor ? pRad->vendor->pMldMgr : NULL;
          wld_mldCapa_t apMldCapa;
@@ -155,15 +160,13 @@ Signed-off-by: Kartheek E <karte@qti.qualcomm.com>
 
 --- a/include/wld/wld_nl80211_types.h
 +++ b/include/wld/wld_nl80211_types.h
-@@ -200,7 +200,10 @@
-     swl_80211_hecap_macCapInfo_t heMacCapabilities;                         /* HE(High Efficiency) 802.11ax mac capabilities */
-     swl_80211_hecap_phyCapInfo_t hePhyCapabilities;                         /* HE(High Efficiency) 802.11ax phy capabilities */
+@@ -203,6 +203,9 @@
      swl_80211_hecap_MCSCap_t heMcsCaps[SWL_80211_HECAP_MCS_CAP_ARRAY_SIZE]; /* The Supported HE-MCS and NSS Set */
--    swl_80211_ehtcap_phyCapInfo_t ehtPhyCapabilities;                       /* EHT(Extremely High Throughput) 802.11be capabilities*/
-+    swl_80211_ehtcap_phyCapInfo_t ehtPhyCapabilities;
-+    uint8_t uhrMacCapabilities[WLD_WIPHY_IFTYPE_MAX][6];
-+    uint8_t uhrPhyCapabilities[WLD_WIPHY_IFTYPE_MAX][5];
-+    bool uhrSupported[WLD_WIPHY_IFTYPE_MAX];                 /* UHR capability per interface type */
+     swl_80211_ehtcap_phyCapInfo_t ehtPhyCapabilities;                       /* EHT(Extremely High Throughput) 802.11be capabilities*/
+     swl_80211_uhrPhyCapInfo_t uhrPhyCapabilities;                           /* UHR(Ultra High Reliability) 802.11bn capabilities */
++    swl_80211_uhrMacCapInfo_t uhrMacCapsByRole[WLD_WIPHY_IFTYPE_MAX];       /* UHR mac capabilities, indexed per interface type */
++    swl_80211_uhrPhyCapInfo_t uhrPhyCapsByRole[WLD_WIPHY_IFTYPE_MAX];       /* UHR phy capabilities, indexed per interface type */
++    bool uhrSupported[WLD_WIPHY_IFTYPE_MAX];                                /* UHR capability per interface type */
      swl_mcs_t mcsStds[SWL_MCS_STANDARD_MAX];                                //support mcs standards (each indexed on its relative enum)
      swl_mcs_legacyIndex_m supportedDataTransmitRates;                       //supported data transmit rates
  } wld_nl80211_bandDef_t;
@@ -178,62 +181,57 @@ Signed-off-by: Kartheek E <karte@qti.qualcomm.com>
 
 --- a/src/nl80211/wld_nl80211_parser.c
 +++ b/src/nl80211/wld_nl80211_parser.c
-@@ -813,23 +813,40 @@
-     ASSERTS_NOT_NULL(tbBand[NL80211_BAND_ATTR_IFTYPE_DATA], SWL_RC_OK, ME, "no iftype data");
-     struct nlattr* nlIfType = NULL;
-     int rem = 0;
--    struct nlattr* tbIfType[NL80211_BAND_IFTYPE_ATTR_UHR_CAP_PHY + 1] = {};
-+    struct nlattr* tbIfType[NL80211_BAND_IFTYPE_ATTR_UHR_CAP_NPCA + 1] = {};
-     nla_for_each_nested(nlIfType, tbBand[NL80211_BAND_ATTR_IFTYPE_DATA], rem) {
--        nla_parse(tbIfType, NL80211_BAND_IFTYPE_ATTR_UHR_CAP_PHY, nla_data(nlIfType), nla_len(nlIfType), NULL);
--        if(!s_isSupportedNlIfType(tbIfType[NL80211_BAND_IFTYPE_ATTR_IFTYPES])) {
--            continue;
--        }
--        struct nlattr* uhrCapPhyAttr = tbIfType[NL80211_BAND_IFTYPE_ATTR_UHR_CAP_PHY];
--        if(uhrCapPhyAttr == NULL) {
--            continue;
--        }
--        /* Only set BN if the UHR PHY capability element is non-zero,
--         * i.e. the driver truly advertises 802.11bn (UHR) support. */
-+        nla_parse(tbIfType, NL80211_BAND_IFTYPE_ATTR_UHR_CAP_NPCA, nla_data(nlIfType), nla_len(nlIfType), NULL);
-+        if(!s_isSupportedNlIfType(tbIfType[NL80211_BAND_IFTYPE_ATTR_IFTYPES])) continue;
-+        struct nlattr* mac = tbIfType[NL80211_BAND_IFTYPE_ATTR_UHR_CAP_MAC];
-+        struct nlattr* phy = tbIfType[NL80211_BAND_IFTYPE_ATTR_UHR_CAP_PHY];
-+        if(mac == NULL || phy == NULL) continue;
-+        uint8_t uhrCapMac[6] = {0};
-         uint8_t uhrCapPhy[5] = {0};
--        NLA_GET_DATA(uhrCapPhy, uhrCapPhyAttr, sizeof(uhrCapPhy));
--        if(memcmp(uhrCapPhy, &((uint8_t[5]) {0}), sizeof(uhrCapPhy)) != 0) {
-+        NLA_GET_DATA(uhrCapMac, mac, sizeof(uhrCapMac));
-+        NLA_GET_DATA(uhrCapPhy, phy, sizeof(uhrCapPhy));
-+        if((memcmp(uhrCapMac, &((uint8_t[6]) {0}), sizeof(uhrCapMac)) == 0) &&
-+           (memcmp(uhrCapPhy, &((uint8_t[5]) {0}), sizeof(uhrCapPhy)) == 0)) continue;
+@@ -828,6 +828,24 @@
+ }
+ 
+ /**
++ * @brief Parses UHR MAC/PHY capabilities for one supported interface role (AP/STA)
++ *
++ * @param [in] tbIfType parsed NL80211_BAND_IFTYPE_ATTR_* table for this iftype entry
++ * @param [out] pBand band structure to update with per-role UHR capabilities
++ * @param [in] ifType role (WLD_WIPHY_IFTYPE_AP or WLD_WIPHY_IFTYPE_STATION) to update
++ */
++static void s_parseUhrCapByRole(struct nlattr* tbIfType[], wld_nl80211_bandDef_t* pBand, wld_iftype_e ifType) {
++    struct nlattr* macAttr = tbIfType[NL80211_BAND_IFTYPE_ATTR_UHR_CAP_MAC];
++    struct nlattr* phyAttr = tbIfType[NL80211_BAND_IFTYPE_ATTR_UHR_CAP_PHY];
++    if((macAttr == NULL) || (phyAttr == NULL)) {
++        return;
++    }
++    NLA_GET_DATA(&pBand->uhrMacCapsByRole[ifType], macAttr, sizeof(swl_80211_uhrMacCapInfo_t));
++    NLA_GET_DATA(&pBand->uhrPhyCapsByRole[ifType], phyAttr, sizeof(swl_80211_uhrPhyCapInfo_t));
++    pBand->uhrSupported[ifType] = true;
++}
++
++/**
+  * @brief Parses UHR (IEEE 802.11bn) attributes from an nl80211 band attribute
+  *
+  * Iterates over NL80211_BAND_ATTR_IFTYPE_DATA in tbBand, selects the supported interface type
+@@ -852,6 +870,24 @@
+             continue;
+         }
+         s_parseUhrCapPhy(tbIfType[NL80211_BAND_IFTYPE_ATTR_UHR_CAP_PHY], pBand);
++
 +        bool apSupported = false;
-+        bool stationSupported = false;
++        bool staSupported = false;
 +        struct nlattr* ift = NULL;
 +        int remIft = 0;
 +        nla_for_each_nested(ift, tbIfType[NL80211_BAND_IFTYPE_ATTR_IFTYPES], remIft) {
-+            if(nla_type(ift) == NL80211_IFTYPE_AP) apSupported = true;
-+            else if(nla_type(ift) == NL80211_IFTYPE_STATION) stationSupported = true;
++            if(nla_type(ift) == NL80211_IFTYPE_AP) {
++                apSupported = true;
++            } else if(nla_type(ift) == NL80211_IFTYPE_STATION) {
++                staSupported = true;
++            }
 +        }
 +        if(apSupported) {
-+            memcpy(pBand->uhrMacCapabilities[WLD_WIPHY_IFTYPE_AP], uhrCapMac, sizeof(uhrCapMac));
-+            memcpy(pBand->uhrPhyCapabilities[WLD_WIPHY_IFTYPE_AP], uhrCapPhy, sizeof(uhrCapPhy));
-+            pBand->uhrSupported[WLD_WIPHY_IFTYPE_AP] = true;
++            s_parseUhrCapByRole(tbIfType, pBand, WLD_WIPHY_IFTYPE_AP);
 +        }
-+        if(stationSupported) {
-+            memcpy(pBand->uhrMacCapabilities[WLD_WIPHY_IFTYPE_STATION], uhrCapMac, sizeof(uhrCapMac));
-+            memcpy(pBand->uhrPhyCapabilities[WLD_WIPHY_IFTYPE_STATION], uhrCapPhy, sizeof(uhrCapPhy));
-+            pBand->uhrSupported[WLD_WIPHY_IFTYPE_STATION] = true;
++        if(staSupported) {
++            s_parseUhrCapByRole(tbIfType, pBand, WLD_WIPHY_IFTYPE_STATION);
 +        }
-+        if(apSupported || stationSupported) {
-             pBand->radStdsMask |= M_SWL_RADSTD_BN;
--            SAH_TRACEZ_INFO(ME, "UHR (802.11bn) capability detected: setting M_SWL_RADSTD_BN");
-+            SAH_TRACEZ_INFO(ME, "UHR (802.11bn) capability detected");
-         }
      }
+ 
      return SWL_RC_DONE;
-@@ -1215,6 +1232,10 @@
+@@ -1215,6 +1251,10 @@
      s_parseSuppCmds(tb, pWiphy);
      s_parseIfTypeExtCapa(tb, pWiphy);
      s_parseMbssidAds(tb, pWiphy);

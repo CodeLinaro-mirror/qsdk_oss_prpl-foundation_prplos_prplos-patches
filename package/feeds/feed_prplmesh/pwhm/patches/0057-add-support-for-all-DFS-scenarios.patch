@@ -130,10 +130,11 @@ Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
  		 *  <p>Enables or disables this Profile.
 --- a/odl/wld_radio.odl
 +++ b/odl/wld_radio.odl
-@@ -155,6 +155,7 @@ define probelist_t{
+@@ -155,7 +155,8 @@ define probelist_t{
  		event 'ChannelSwitchComplete!';
  		event 'Channel change event!';
  		event 'DFS Done!';
+ 		event 'AFC update event!';
 +		event 'ChannelSwitchReason!';
  		
  		/**

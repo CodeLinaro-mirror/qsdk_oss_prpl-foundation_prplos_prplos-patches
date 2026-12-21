@@ -132,10 +132,11 @@ diff --git a/src/nl80211/wld_hostapd_cfgFile.c b/src/nl80211/wld_hostapd_cfgFile
 index fe70feb..645d5c5 100644
 --- a/src/nl80211/wld_hostapd_cfgFile.c
 +++ b/src/nl80211/wld_hostapd_cfgFile.c
-@@ -2500,6 +2500,10 @@ void wld_hostapd_cfgFile_setVapConfig(T_AccessPoint* pAP, swl_mapChar_t* vapConf
+@@ -2544,6 +2544,11 @@ void wld_hostapd_cfgFile_setVapConfig(T_AccessPoint* pAP, swl_mapChar_t* vapConf
+     if(pAP->pBus && amxd_object_get_bool(pAP->pBus, "DisassocLowAck", NULL)) {
          swl_mapCharFmt_addValInt32(vapConfigMap, "disassoc_low_ack", 1);
      }
- 
++
 +    if(pAP->pBus && amxd_object_get_bool(pAP->pBus, "DfsChanRecoveryEnable", NULL)) {
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "dfs_chan_recovery", 1);
 +    }

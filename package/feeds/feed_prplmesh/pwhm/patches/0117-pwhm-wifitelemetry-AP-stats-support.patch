@@ -189,7 +189,7 @@ index cbf0205fe48ca8b8215b837c5c597c18e216d31d..f584c06a8d686465b0225e214c41c37d
  
  /**
   * PRIVATE STURCTURS
-@@ -99,6 +200,544 @@ typedef struct {
+@@ -99,6 +200,590 @@ typedef struct {
      struct rtgenmsg gen; // General form of address family dependent message
  } nl_req_t;
  
@@ -731,95 +731,71 @@ index cbf0205fe48ca8b8215b837c5c597c18e216d31d..f584c06a8d686465b0225e214c41c37d
 +    return false;
 +}
 +
++/**
++ * @brief Override basic RTM_GETLINK stats with WiFi telemetry values, when available.
++ *
++ * Falls back to the already-populated RTM_GETLINK values (logged as a warning)
++ * when no WiFi telemetry data is available yet.
++ */
++static void s_applyWifiTelemetryOverride(const char* pIfaceName, T_Stats* pInterfaceStats) {
++    s_wifiTelemetryPktStats_t teleStats;
++    memset(&teleStats, 0, sizeof(teleStats));
++
++    if(s_getWifiTelemetryPacketStats(pIfaceName, &teleStats)) {
++        /* Override with WiFi-specific values */
++        pInterfaceStats->MulticastPacketsReceived = teleStats.mcastRxPackets;
++        pInterfaceStats->UnicastPacketsReceived   = teleStats.ucastRxPackets;
++        pInterfaceStats->ErrorsReceived           = teleStats.rxFailed;
++        pInterfaceStats->DiscardPacketsReceived   = teleStats.rxFailed;
++        pInterfaceStats->DiscardPacketsSent       = teleStats.txDropped;
++        pInterfaceStats->ErrorsSent               = teleStats.txFailed;
++        pInterfaceStats->MulticastPacketsSent     = teleStats.mcastTxPackets;
++        pInterfaceStats->UnicastPacketsSent       = teleStats.ucastTxPackets;
++        SAH_TRACEZ_INFO(ME,
++            "WDEV DM stats iface='%s': bytes RX=%llu TX=%llu, packets RX=%u TX=%u, "
++            "errors RX=%u TX=%u, discarded RX=%u TX=%u, "
++            "multicast RX=%u TX=%u, unicast RX=%u TX=%u, broadcast TX=%u",
++            pIfaceName,
++            (unsigned long long) pInterfaceStats->BytesReceived,
++            (unsigned long long) pInterfaceStats->BytesSent,
++            pInterfaceStats->PacketsReceived, pInterfaceStats->PacketsSent,
++            pInterfaceStats->ErrorsReceived, pInterfaceStats->ErrorsSent,
++            pInterfaceStats->DiscardPacketsReceived, pInterfaceStats->DiscardPacketsSent,
++            pInterfaceStats->MulticastPacketsReceived, pInterfaceStats->MulticastPacketsSent,
++            pInterfaceStats->UnicastPacketsReceived, pInterfaceStats->UnicastPacketsSent,
++            pInterfaceStats->BroadcastPacketsSent);
++        pInterfaceStats->BroadcastPacketsSent     = teleStats.bcastTxPackets;
++    } else {
++        SAH_TRACEZ_WARNING(ME,
++            "WiFi telemetry unavailable for '%s', using RTM_GETLINK fallback "
++            "(ErrorsReceived=%u, MulticastPacketsReceived=%u, ErrorsSent=%u) "
++            "-- UnicastPackets/BroadcastPackets/MulticastPacketsSent will be 0",
++            pIfaceName,
++            pInterfaceStats->ErrorsReceived,
++            pInterfaceStats->MulticastPacketsReceived,
++            pInterfaceStats->ErrorsSent);
++    }
++}
++
  
  /**
   * FUNCTIONS
-@@ -146,25 +785,67 @@ static bool s_getRtmNewLinkInterfaceStats(const struct nlmsghdr* pMsg, const cha
-             if(ifaceNameMatched) {
-                 struct rtnl_link_stats* stats = (struct rtnl_link_stats*) (RTA_DATA(attribute));
- 
--                pInterfaceStats->BytesSent = stats->tx_bytes;
--                pInterfaceStats->BytesReceived = stats->rx_bytes;
--                pInterfaceStats->PacketsSent = stats->tx_packets;
--                pInterfaceStats->PacketsReceived = stats->rx_packets;
--                pInterfaceStats->ErrorsSent = stats->tx_errors;
--                pInterfaceStats->ErrorsReceived = stats->rx_errors;
--                pInterfaceStats->RetransCount = 0;
--                pInterfaceStats->DiscardPacketsSent = stats->tx_dropped;
--                pInterfaceStats->DiscardPacketsReceived = stats->rx_dropped;
--                pInterfaceStats->UnicastPacketsSent = 0;
--                pInterfaceStats->UnicastPacketsReceived = 0;
--                pInterfaceStats->MulticastPacketsSent = 0;
--                pInterfaceStats->MulticastPacketsReceived = stats->multicast;
--                pInterfaceStats->BroadcastPacketsSent = 0;
--                pInterfaceStats->BroadcastPacketsReceived = 0;
-+                /* Populate basic stats from RTM_GETLINK */
-+                pInterfaceStats->BytesSent                  = stats->tx_bytes;
-+                pInterfaceStats->BytesReceived              = stats->rx_bytes;
-+                pInterfaceStats->PacketsSent                = stats->tx_packets;
-+                pInterfaceStats->PacketsReceived            = stats->rx_packets;
-+                pInterfaceStats->RetransCount               = 0;
-+                pInterfaceStats->DiscardPacketsSent         = stats->tx_dropped;
-+                pInterfaceStats->DiscardPacketsReceived     = stats->rx_dropped;
-+                pInterfaceStats->UnicastPacketsSent         = 0;
-+                pInterfaceStats->UnicastPacketsReceived     = 0;
-+                pInterfaceStats->MulticastPacketsSent       = 0;
-+                pInterfaceStats->BroadcastPacketsSent       = 0;
-+                pInterfaceStats->BroadcastPacketsReceived   = 0;
-                 pInterfaceStats->UnknownProtoPacketsReceived = 0;
--                pInterfaceStats->FailedRetransCount = 0;
--                pInterfaceStats->RetryCount = 0;
--                pInterfaceStats->MultipleRetryCount = 0;
-+                pInterfaceStats->FailedRetransCount         = 0;
-+                pInterfaceStats->RetryCount                 = 0;
-+                pInterfaceStats->MultipleRetryCount         = 0;
-+
-+                /* Fallback values from RTM_GETLINK (overridden by WiFi telemetry below) */
-+                pInterfaceStats->ErrorsSent                 = stats->tx_errors;
-+                pInterfaceStats->ErrorsReceived             = stats->rx_errors;
-+                pInterfaceStats->MulticastPacketsReceived   = stats->multicast;
-+
-+
-+                s_wifiTelemetryPktStats_t teleStats;
-+                memset(&teleStats, 0, sizeof(teleStats));
-+
-+                if(s_getWifiTelemetryPacketStats(pIfaceName, &teleStats)) {
-+                    /* Override with WiFi-specific values */
-+                    pInterfaceStats->MulticastPacketsReceived = teleStats.mcastRxPackets;
-+                    pInterfaceStats->UnicastPacketsReceived   = teleStats.ucastRxPackets;
-+                    pInterfaceStats->ErrorsReceived           = teleStats.rxFailed;
-+                    pInterfaceStats->DiscardPacketsReceived   = teleStats.rxFailed;
-+                    pInterfaceStats->DiscardPacketsSent       = teleStats.txDropped;
-+                    pInterfaceStats->ErrorsSent               = teleStats.txFailed;
-+                    pInterfaceStats->MulticastPacketsSent     = teleStats.mcastTxPackets;
-+                    pInterfaceStats->UnicastPacketsSent       = teleStats.ucastTxPackets;
-+                    SAH_TRACEZ_INFO(ME,
-+                        "WDEV DM stats iface='%s': bytes RX=%llu TX=%llu, packets RX=%u TX=%u, "
-+                        "errors RX=%u TX=%u, discarded RX=%u TX=%u, "
-+                        "multicast RX=%u TX=%u, unicast RX=%u TX=%u, broadcast TX=%u",
-+                        pIfaceName,
-+                        (unsigned long long)pInterfaceStats->BytesReceived,
-+                        (unsigned long long)pInterfaceStats->BytesSent,
-+                        pInterfaceStats->PacketsReceived, pInterfaceStats->PacketsSent,
-+                        pInterfaceStats->ErrorsReceived, pInterfaceStats->ErrorsSent,
-+                        pInterfaceStats->DiscardPacketsReceived, pInterfaceStats->DiscardPacketsSent,
-+                        pInterfaceStats->MulticastPacketsReceived, pInterfaceStats->MulticastPacketsSent,
-+                        pInterfaceStats->UnicastPacketsReceived, pInterfaceStats->UnicastPacketsSent,
-+                        pInterfaceStats->BroadcastPacketsSent);
-+                    pInterfaceStats->BroadcastPacketsSent     = teleStats.bcastTxPackets;
-+                } else {
-+                    SAH_TRACEZ_WARNING(ME,
-+                        "WiFi telemetry unavailable for '%s', using RTM_GETLINK fallback "
-+                        "(ErrorsReceived=%u, MulticastPacketsReceived=%u, ErrorsSent=%u) "
-+                        "-- UnicastPackets/BroadcastPackets/MulticastPacketsSent will be 0",
-+                        pIfaceName,
-+                        pInterfaceStats->ErrorsReceived,
-+                        pInterfaceStats->MulticastPacketsReceived,
-+                        pInterfaceStats->ErrorsSent);
-+                }
- 
+@@ -182,6 +867,7 @@
+                 pInterfaceStats->FailedRetransCount = 0;
+                 pInterfaceStats->RetryCount = 0;
+                 pInterfaceStats->MultipleRetryCount = 0;
++                s_applyWifiTelemetryOverride(pIfaceName, pInterfaceStats);
+                 return true;
+             } else if(attr_stats && (RTA_PAYLOAD(attr_stats) >= sizeof(struct rtnl_link_stats))) {
+                 struct rtnl_link_stats* stats = (struct rtnl_link_stats*) (RTA_DATA(attr_stats));
+@@ -205,6 +891,7 @@
+                 pInterfaceStats->FailedRetransCount = 0;
+                 pInterfaceStats->RetryCount = 0;
+                 pInterfaceStats->MultipleRetryCount = 0;
++                s_applyWifiTelemetryOverride(pIfaceName, pInterfaceStats);
                  return true;
              }
+         }
 diff --git a/src/wld_radio.c b/src/wld_radio.c
 index 0d60bea4dc253472c47980e9cfa07541f45b6f0c..397a6243694891034ee343178c47bb9460077c55 100644
 --- a/src/wld_radio.c
@@ -831,7 +807,7 @@ index 0d60bea4dc253472c47980e9cfa07541f45b6f0c..397a6243694891034ee343178c47bb94
 -    if(!(wld_rad_hasActiveVap(pR) || wld_rad_hasRunningEndpoint(pR)) || (pR->pFA->mfn_wrad_stats(pR) < 0)) {
 -        // Update the stats with Linux counters if we don't handle them in the plugin.
 -        wld_updateRadioStats(pR, NULL);
-+    if(amxd_object_get_bool(stats, "Enable", NULL)) {
++    if(amxc_var_dyncast(bool, amxd_object_get_param_value(stats, "Enable"))) {
 +        if(!(wld_rad_hasActiveVap(pR) || wld_rad_hasRunningEndpoint(pR)) || (pR->pFA->mfn_wrad_stats(pR) < 0)) {
 +            // Update the stats with Linux counters if we don't handle them in the plugin.
 +            wld_updateRadioStats(pR, NULL);
@@ -857,7 +833,7 @@ index 84c24ddb42706ddb47f92cf99c974d3f5e5064cc..0f3150861504de206ed6248537fbfbdf
      T_EndPoint* pEP = (T_EndPoint*) pSSID->ENDP_HOOK;
  
 -    if(debugIsEpPointer(pEP)) {
-+    if(amxd_object_get_bool(stats, "Enable", NULL)) {
++    if(amxc_var_dyncast(bool, amxd_object_get_param_value(stats, "Enable"))) {
 +        if(debugIsEpPointer(pEP)) {
  
          T_EndPointStats epStats;

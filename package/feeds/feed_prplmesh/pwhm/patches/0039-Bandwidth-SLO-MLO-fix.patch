@@ -64,7 +64,7 @@ index 6c6e8a7..48c0b70 100644
 @@ -211,6 +211,14 @@ bool wld_hostapd_createBssConfig(wld_hostapd_bssConfig_t** ppbssConfig, swl_mapC
          "hw_mode", "channel", "country_code",
          "ieee80211d", "ieee80211h",
-         "ieee80211n", "ieee80211ac", "ieee80211ax", "ieee80211be",
+         "ieee80211n", "ieee80211ac", "ieee80211ax", "ieee80211be", "ieee80211bn",
 +        "ht_capab",
 +        "vht_capab", "vht_oper_chwidth", "vht_oper_centr_freq_seg0_idx",
 +        "he_oper_chwidth", "he_oper_centr_freq_seg0_idx",

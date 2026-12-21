@@ -28,7 +28,7 @@ Signed-off-by: Harini Pavithra Elangovan <helangov@qti.qualcomm.com>
      return SWL_RC_OK;
 --- a/include_priv/Plugin/wifiGen_rad.h
 +++ b/include_priv/Plugin/wifiGen_rad.h
-@@ -99,34 +99,38 @@ swl_rc_ne wifiGen_rad_getScanResults(T_Radio* rad, wld_scanResults_t* results);
+@@ -99,40 +99,44 @@ swl_rc_ne wifiGen_rad_getScanResults(T_Radio* rad, wld_scanResults_t* results);
  swl_rc_ne wifiGen_rad_getAirStats(T_Radio* pRad, wld_airStats_t* pStats);
  swl_rc_ne wifiGen_rad_getSpectrumInfo(T_Radio* rad, bool update _UNUSED, amxc_llist_t* llSpectrumChannelInfo);
  swl_rc_ne wifiGen_rad_bgDfsStartExt(T_Radio* pRad, wld_startBgdfsArgs_t* args);
@@ -38,6 +38,12 @@ Signed-off-by: Harini Pavithra Elangovan <helangov@qti.qualcomm.com>
 +swl_rc_ne wifiGen_rad_addStaMon(T_Radio* pRad, T_NonAssociatedDevice* pMD);
 +swl_rc_ne wifiGen_rad_delStaMon(T_Radio* pRad, T_NonAssociatedDevice* pMD);
 +swl_rc_ne wifiGen_rad_updateMonStats(T_Radio* pRad);
+ 
+ /**
+  * @brief register the generic plugin's driver -> chipset vendor mappings
+  *        into the given vendor context. Called once at plugin init.
+  */
+ swl_rc_ne wifiGen_rad_registerChipVendors(vendor_t* vendor);
  
  /**
   * @brief disable fronthaul (ie vaps) on hostapd instance
@@ -86,7 +92,7 @@ Signed-off-by: Harini Pavithra Elangovan <helangov@qti.qualcomm.com>
      wld_nl80211_getSharedState();
 --- a/src/Plugin/wifiGen_rad.c
 +++ b/src/Plugin/wifiGen_rad.c
-@@ -660,4 +660,10 @@ swl_rc_ne wifiGen_rad_supports(T_Radio* pRad) {
+@@ -660,11 +660,17 @@ swl_rc_ne wifiGen_rad_supports(T_Radio* pRad) {
      /* Enable WPS 2.0 -- Do this only when you know that WPS 2.0 is supported & needed! */
      pRad->wpsConst->wpsSupVer = 2;
  
@@ -96,7 +102,14 @@ Signed-off-by: Harini Pavithra Elangovan <helangov@qti.qualcomm.com>
 +                    pRad->Name, pRad->stationMonitorOffChannelSupported,
 +                    wiphyInfo.suppCmds.remainOnChannel);
 +
-     if(wiphyInfo.suppMlo && (pOperBand->radStdsMask & M_SWL_RADSTD_BE)) {
+     /* By default, set mscsSupported/scsSupported to false.
+      * Vendor-specific mfn_wrad_supports should detect and set these if supported.
+      * Do not enable here: let vendor manage these capabilities.
+      */
+     pRad->cap.mscsSupported = false;
+     pRad->cap.scsSupported = false;
+ 
+     if(wiphyInfo.suppMlo && swl_radStd_hasRadStdOrHigher(pOperBand->radStdsMask, SWL_RADSTD_BE)) {
 @@ -1376,3 +1376,114 @@ swl_rc_ne wifiGen_rad_fsmReset(T_Radio* pRad) {
      wld_rad_fsm_reset(pRad);
      return SWL_RC_OK;
