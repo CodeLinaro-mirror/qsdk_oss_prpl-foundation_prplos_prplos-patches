@@ -31,13 +31,14 @@ diff --git a/include/wld/wld_nl80211_types.h b/include/wld/wld_nl80211_types.h
 index 2edcc03..be325de 100644
 --- a/include/wld/wld_nl80211_types.h
 +++ b/include/wld/wld_nl80211_types.h
-@@ -204,6 +204,7 @@ typedef struct {
-     uint8_t uhrMacCapabilities[WLD_WIPHY_IFTYPE_MAX][6];
-     uint8_t uhrPhyCapabilities[WLD_WIPHY_IFTYPE_MAX][5];
-     bool uhrSupported[WLD_WIPHY_IFTYPE_MAX];                 /* UHR capability per interface type */
+@@ -206,6 +206,7 @@ typedef struct {
+     swl_80211_uhrMacCapInfo_t uhrMacCapsByRole[WLD_WIPHY_IFTYPE_MAX];       /* UHR mac capabilities, indexed per interface type */
+     swl_80211_uhrPhyCapInfo_t uhrPhyCapsByRole[WLD_WIPHY_IFTYPE_MAX];       /* UHR phy capabilities, indexed per interface type */
+     bool uhrSupported[WLD_WIPHY_IFTYPE_MAX];                                /* UHR capability per interface type */
 +    bool npcaSupport;                                                        //support Non-Primary Channel Access
      swl_mcs_t mcsStds[SWL_MCS_STANDARD_MAX];                                //support mcs standards (each indexed on its relative enum)
      swl_mcs_legacyIndex_m supportedDataTransmitRates;                       //supported data transmit rates
+     uint32_t maxBitRate;                                                    // maximum supported bitrate in Mbps
  } wld_nl80211_bandDef_t;
 diff --git a/odl/wld_radio.odl b/odl/wld_radio.odl
 index 96b3c1f..6750b45 100644
@@ -71,18 +72,18 @@ diff --git a/src/nl80211/wld_nl80211_parser.c b/src/nl80211/wld_nl80211_parser.c
 index 2e706a5..5897048 100644
 --- a/src/nl80211/wld_nl80211_parser.c
 +++ b/src/nl80211/wld_nl80211_parser.c
-@@ -817,6 +817,11 @@ static swl_rc_ne s_parseUhrAttrs(struct nlattr* tbBand[], wld_nl80211_bandDef_t*
-     nla_for_each_nested(nlIfType, tbBand[NL80211_BAND_ATTR_IFTYPE_DATA], rem) {
-         nla_parse(tbIfType, NL80211_BAND_IFTYPE_ATTR_UHR_CAP_NPCA, nla_data(nlIfType), nla_len(nlIfType), NULL);
-         if(!s_isSupportedNlIfType(tbIfType[NL80211_BAND_IFTYPE_ATTR_IFTYPES])) continue;
-+        struct nlattr* uhrCapMacAttr = tbIfType[NL80211_BAND_IFTYPE_ATTR_UHR_CAP_MAC];
-+        if((uhrCapMacAttr != NULL) && (nla_len(uhrCapMacAttr) >= 1)) {
-+            const uint8_t* uhrCapMac = nla_data(uhrCapMacAttr);
-+            pBand->npcaSupport |= ((uhrCapMac[0] & BIT(4)) != 0);
-+        }
-         struct nlattr* mac = tbIfType[NL80211_BAND_IFTYPE_ATTR_UHR_CAP_MAC];
-         struct nlattr* phy = tbIfType[NL80211_BAND_IFTYPE_ATTR_UHR_CAP_PHY];
-         if(mac == NULL || phy == NULL) continue;
+@@ -906,9 +906,11 @@ static swl_rc_ne s_parseUhrAttrs(struct nlattr* tbBand[], wld_nl80211_bandDef_t*
+         }
+         if(apSupported) {
+             s_parseUhrCapByRole(tbIfType, pBand, WLD_WIPHY_IFTYPE_AP);
++            pBand->npcaSupport |= pBand->uhrMacCapsByRole[WLD_WIPHY_IFTYPE_AP].npcaSupport;
+         }
+         if(staSupported) {
+             s_parseUhrCapByRole(tbIfType, pBand, WLD_WIPHY_IFTYPE_STATION);
++            pBand->npcaSupport |= pBand->uhrMacCapsByRole[WLD_WIPHY_IFTYPE_STATION].npcaSupport;
+         }
+     }
+
 diff --git a/src/wld_radio.c b/src/wld_radio.c
 index 21579c8..7b84408 100644
 --- a/src/wld_radio.c

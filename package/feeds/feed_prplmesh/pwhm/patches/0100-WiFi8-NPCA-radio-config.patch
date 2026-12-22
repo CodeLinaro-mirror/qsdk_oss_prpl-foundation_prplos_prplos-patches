@@ -368,14 +368,14 @@ index 4eab85c..16b480b 100644
                                            amxc_var_t* const retval,
                                            void* priv);
 
-+amxd_status_t wld_ep_validateNPCAEnable_pvf(amxd_object_t* object,
++amxd_status_t _wld_ep_validateNPCAEnable_pvf(amxd_object_t* object,
 +                                            amxd_param_t* param,
 +                                            amxd_action_t reason,
 +                                            const amxc_var_t* const args,
 +                                            amxc_var_t* const retval,
 +                                            void* priv);
 +
-+amxd_status_t wld_ep_setNPCAEnable_pwf(amxd_object_t* object,
++amxd_status_t _wld_ep_setNPCAEnable_pwf(amxd_object_t* object,
 +                                        amxd_param_t* param,
 +                                        amxd_action_t reason,
 +                                        const amxc_var_t* const args,
@@ -383,7 +383,7 @@ index 4eab85c..16b480b 100644
 +                                        void* priv);
 +
  /* AMX action write handler for EndPoint.CSwOpts (STA side) */
- amxd_status_t wld_ep_setCSwOpts_pwf(amxd_object_t* object,
+ amxd_status_t _wld_ep_setCSwOpts_pwf(amxd_object_t* object,
                                       amxd_param_t* param,
 diff --git a/odl/wld_endpoint.odl b/odl/wld_endpoint.odl
 index cfe9b7a..104b1ba 100644
@@ -412,19 +412,20 @@ diff --git a/src/wld_endpoint.c b/src/wld_endpoint.c
 index f7ed0b8..6e61f59 100644
 --- a/src/wld_endpoint.c
 +++ b/src/wld_endpoint.c
-@@ -451,6 +451,55 @@ amxd_status_t wld_ep_setSTADfsEnable_pwf(amxd_object_t* object,
+@@ -451,6 +451,56 @@ amxd_status_t wld_ep_setSTADfsEnable_pwf(amxd_object_t* object,
      return amxd_status_ok;
  }
 
-+amxd_status_t wld_ep_validateNPCAEnable_pvf(amxd_object_t* object,
++amxd_status_t _wld_ep_validateNPCAEnable_pvf(amxd_object_t* object,
 +                                             amxd_param_t* param _UNUSED,
 +                                             amxd_action_t reason _UNUSED,
 +                                             const amxc_var_t* const args,
 +                                             amxc_var_t* const retval _UNUSED,
 +                                             void* priv _UNUSED) {
 +    ASSERTS_FALSE(amxc_var_is_null(args), amxd_status_invalid_value, ME, "invalid args");
++    ASSERTS_EQUALS(amxd_object_get_type(object), amxd_object_instance, amxd_status_ok, ME, "obj is not instance");
 +    T_EndPoint* pEP = wld_ep_fromObj(object);
-+    ASSERTI_NOT_NULL(pEP, amxd_status_invalid_value, ME, "No endpoint mapped");
++    ASSERTI_NOT_NULL(pEP, amxd_status_ok, ME, "No endpoint mapped");
 +
 +    if(amxc_var_dyncast(bool, args)) {
 +        ASSERTS_NOT_NULL(pEP->pRadio, amxd_status_invalid_value, ME, "No radio mapped");
@@ -437,7 +438,7 @@ index f7ed0b8..6e61f59 100644
 +    return amxd_status_ok;
 +}
 +
-+amxd_status_t wld_ep_setNPCAEnable_pwf(amxd_object_t* object,
++amxd_status_t _wld_ep_setNPCAEnable_pwf(amxd_object_t* object,
 +                                        amxd_param_t* param _UNUSED,
 +                                        amxd_action_t reason _UNUSED,
 +                                        const amxc_var_t* const args,

@@ -255,7 +255,7 @@ Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
      swl_mapCharFmt_addValInt32(radConfigMap, "op_class", swl_chanspec_getOperClass(&tgtChspec));
      swl_mapChar_add(radConfigMap, "country_code", pRad->regulatoryDomain);
      swl_mapChar_add(radConfigMap, "ieee80211d", "1");
-@@ -1445,6 +1452,12 @@ void wld_hostapd_cfgFile_setVapConfig(T_
+@@ -1531,6 +1538,12 @@ void wld_hostapd_cfgFile_setVapConfig(T_
          swl_mapChar_add(vapConfigMap, "dpp_configurator_connectivity", "1");
      }
  
@@ -265,15 +265,16 @@ Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "dcs_enable", (int32_t) pAP->DCS_Enable);
 +    }
 +
- 
      // rnr standard config
      bool isIEEE80211k = pAP->IEEE80211kEnable && pAP->pRadio->IEEE80211kSupported;
+     bool rnrCfgStd = isIEEE80211k && (wld_ap_getDiscoveryMethod(pAP) == M_AP_DM_RNR);
 --- a/src/wld_accesspoint.c
 +++ b/src/wld_accesspoint.c
-@@ -185,6 +185,21 @@ static void s_setDefaults(T_AccessPoint*
+@@ -185,7 +185,22 @@ static void s_setDefaults(T_AccessPoint*
      pAP->MaxStations = pRad->maxNrHwSta;
-     swl_str_copy(pAP->DPP_Role, sizeof(pAP->DPP_Role), "Configurator");
-     swl_str_copy(pAP->DPP_BootstrapType, sizeof(pAP->DPP_BootstrapType), "QR");
+     pAP->dppConfig.role = DPP_ROLE_AP_RELAY;
+ 
+     pAP->dppConfig.bootstrapType = DPP_BOOTSTRAP_QR;
 +    pAP->DCS_Enable = 0;
 +    pAP->DCS_WlanIntrDetectionThreshold = 0;
 +    pAP->DCS_WlanIntrTxErrThreshold = 0;

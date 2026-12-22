@@ -5,6 +5,12 @@ Subject: [PATCH] WPS onboarding fails on controller
 
 Change-Id: I25754523981e3a0e935c0c8cc8a69ebe8c3c3b2f
 Signed-off-by: VedhaLoganathan <vedhaval@qti.qualcomm.com>
+
+Adjusted hunk #4's context: kept s_doSetApSec()'s pRad parameter marked
+_UNUSED, since 0070-fix-beacon-still-advertises-MRSNO-params (which had
+dropped that annotation to use pRad for an MLO RE_ADD_LINK check) is now
+itself dropped (see that patch's header), so pRad is still unused in
+s_doSetApSec().
 ---
 
 diff --git a/src/Plugin/wifiGen_fsm.c b/src/Plugin/wifiGen_fsm.c
@@ -52,6 +58,6 @@ index 17418d6..294ac8c 100644
 +    }
 +}
 +
- static bool s_doSetApSec(T_AccessPoint* pAP, T_Radio* pRad) {
+ static bool s_doSetApSec(T_AccessPoint* pAP, T_Radio* pRad _UNUSED) {
      ASSERTS_NOT_NULL(pAP, true, ME, "NULL");
      ASSERTI_TRUE(wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface), true, ME, "%s: wpaCtrl disconnected", pAP->alias);

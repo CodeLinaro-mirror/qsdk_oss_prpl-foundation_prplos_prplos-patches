@@ -264,11 +264,11 @@ Signed-off-by: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
 --- a/src/nl80211/wld_hostapd_cfgFile.c	2026-10-13 23:57:30.463857364 +0530
 +++ b/src/nl80211/wld_hostapd_cfgFile.c	2026-10-14 01:20:32.735574710 +0530
 @@ -79,6 +79,7 @@
- #include "wld_wpaCtrlInterface.h"
  #include "wld_wpaCtrl_api.h"
  #include "wld_secDmn.h"
+ #include "wld_afc.h"
 +#include "wld_ep_nl80211.h"
- 
+
  #define ME "hapdCfg"
  
 @@ -207,11 +208,71 @@

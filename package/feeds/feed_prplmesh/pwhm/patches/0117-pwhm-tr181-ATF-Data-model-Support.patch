@@ -72,10 +72,10 @@ diff --git a/src/Plugin/wifiGen.c b/src/Plugin/wifiGen.c
 diff --git a/src/Plugin/wifiGen_rad.c b/src/Plugin/wifiGen_rad.c
 --- a/src/Plugin/wifiGen_rad.c
 +++ b/src/Plugin/wifiGen_rad.c
-@@ -79,6 +79,7 @@
- #include "wld/wld_assocdev.h"
- #include "wld/wld_sensing.h"
+@@ -77,6 +77,7 @@
+ #include "wld/wld_eventing.h"
  #include "wld/wld_secDmn.h"
+ #include "wld/wld_afc.h"
 +#include "wld/wld_wpaCtrlMngr.h"
  #include "wifiGen_rad.h"
  #include "wifiGen_hapd.h"

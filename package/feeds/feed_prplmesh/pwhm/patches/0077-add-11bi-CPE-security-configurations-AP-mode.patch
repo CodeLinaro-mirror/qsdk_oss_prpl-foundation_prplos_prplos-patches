@@ -487,22 +487,22 @@ Signed-off-by: Karteek E <karte@qti.qualcomm.com>
 +        swl_mapCharFmt_addValStr(network, "key_mgmt", "%s%s%s%s",
                                   ((mfp != SWL_SECURITY_MFPMODE_REQUIRED) ? "WPA-PSK " : ""),
                                   ((mfp == SWL_SECURITY_MFPMODE_REQUIRED) ? "WPA-PSK-SHA256 " : ""),
--                                 (wld_rad_checkEnabledRadStd(pRad, SWL_RADSTD_BE) ? "SAE SAE-EXT-KEY" : "SAE"));
-+                                 (wld_rad_checkEnabledRadStd(pRad, SWL_RADSTD_BE) ? "SAE SAE-EXT-KEY" : "SAE"),
+-                                 (ehtPlus ? "SAE SAE-EXT-KEY" : "SAE"));
++                                 (ehtPlus ? "SAE SAE-EXT-KEY" : "SAE"),
 +                                 (epProfile->eppke ? " EPPKE" : ""));
 +        swl_mapCharFmt_addValInt32(network, "pmksa_privacy", epProfile->pmksaCachingPrivacy ? 1 : 0);
-         swl_mapChar_add(network, "pairwise", wld_rad_checkEnabledRadStd(pRad, SWL_RADSTD_BE) ? "CCMP GCMP-256" : "CCMP");
+         swl_mapChar_add(network, "pairwise", ehtPlus ? "CCMP GCMP-256" : "CCMP");
          swl_mapChar_add(network, "group", "CCMP");
          swl_mapChar_add(network, "auth_alg", "OPEN");
 @@ -315,7 +319,10 @@
      case SWL_SECURITY_APMODE_WPA3_P:
      {
          swl_mapChar_add(network, "proto", "RSN");
--        swl_mapChar_add(network, "key_mgmt", wld_rad_checkEnabledRadStd(pRad, SWL_RADSTD_BE) ? "SAE SAE-EXT-KEY" : "SAE");
+-        swl_mapChar_add(network, "key_mgmt", ehtPlus ? "SAE SAE-EXT-KEY" : "SAE");
 +        swl_mapCharFmt_addValStr(network, "key_mgmt", "%s%s",
-+                                 (wld_rad_checkEnabledRadStd(pRad, SWL_RADSTD_BE) ? "SAE SAE-EXT-KEY" : "SAE"),
++                                 (ehtPlus ? "SAE SAE-EXT-KEY" : "SAE"),
 +                                 (epProfile->eppke ? " EPPKE" : ""));
 +        swl_mapCharFmt_addValInt32(network, "pmksa_privacy", epProfile->pmksaCachingPrivacy ? 1 : 0);
-         swl_mapChar_add(network, "pairwise", wld_rad_checkEnabledRadStd(pRad, SWL_RADSTD_BE) ? "CCMP GCMP-256" : "CCMP");
+         swl_mapChar_add(network, "pairwise", ehtPlus ? "CCMP GCMP-256" : "CCMP");
          swl_mapChar_add(network, "group", "CCMP");
          swl_mapChar_add(network, "auth_alg", "OPEN");

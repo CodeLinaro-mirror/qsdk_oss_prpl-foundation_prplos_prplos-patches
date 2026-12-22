@@ -11,10 +11,12 @@ Signed-off-by: Sandeep Tomer <stomer@qti.qualcomm.com>
  8 files changed
 --- a/odl/wld_endpoint.odl
 +++ b/odl/wld_endpoint.odl
-@@ -823,6 +823,23 @@
- 
- 			/** Triggers a chirp message to start authentication */
--			bool chirp(%in uint32 id);
+@@ -897,6 +897,25 @@
+ 			 * @param key    Pre-existing private key (hex), optional.
+ 			 */
+ 			uint32 GenerateBootstrapURI(%in string curve, %in uint32 chan, %in uint32 operatingclass, %in string key);
++
++			/** Triggers a chirp message to start authentication, with prplMesh netrole/iterations extensions. */
 +			bool chirp(%in uint32 id, %in string netrole, %in uint32 iterations);
 +
 +			/** Generates bootstrap info for prplMesh and returns "id=<id>\nuri=<uri>". */
@@ -32,7 +34,6 @@ Signed-off-by: Sandeep Tomer <stomer@qti.qualcomm.com>
 +
 +			/** Reads the global 1905 DPP connector. */
 +			string getDpp1905Connector();
-+
  		}
  		
  		/**
@@ -53,15 +54,30 @@ Signed-off-by: Sandeep Tomer <stomer@qti.qualcomm.com>
  			 * configureDPP 
 --- a/src/wld_endpoint.c
 +++ b/src/wld_endpoint.c
-@@ -2789,11 +2789,19 @@ amxd_status_t _chirp(amxd_object_t* obj,
+@@ -3069,6 +3069,173 @@
+    return amxd_status_ok;
+ }
  
-     uint32_t id = GET_UINT32(args, "id");
--    char cmd[128] = {0};
++static bool s_dppCtrlReady(T_EndPoint* pEP) {
++    return (pEP != NULL) && wld_wpaCtrlInterface_isReady(pEP->wpaCtrlInterface);
++}
++
++/* prplMesh-specific chirp RPC, distinct from GeneratedQR[].Chirp() (_Chirp above):
++ * takes the bootstrap id directly plus netrole/iterations extensions used by
++ * the prplMesh DPP onboarding flow. */
++amxd_status_t _chirp(amxd_object_t* obj,
++                      amxd_function_t* func _UNUSED,
++                      amxc_var_t* args,
++                      amxc_var_t* retMap) {
++    T_EndPoint* pEP = wld_ep_fromObj(amxd_object_get_parent(obj));
++    ASSERTS_TRUE(s_dppCtrlReady(pEP), amxd_status_not_supported, ME,
++                 "DPP wpa_ctrl is not ready");
++
++    uint32_t id = GET_UINT32(args, "id");
 +    const char* netrole = GET_CHAR(args, "netrole");
 +    uint32_t iterations = GET_UINT32(args, "iterations");
 +    char cmd[256] = {0};
-     
--    snprintf(cmd, sizeof(cmd), "DPP_CHIRP own=%u", id);
++
 +    int len = snprintf(cmd, sizeof(cmd), "DPP_CHIRP own=%u", id);
 +    if(iterations > 0) {
 +        len += snprintf(cmd + len, sizeof(cmd) - len, " iter=%u", iterations);
@@ -69,18 +85,14 @@ Signed-off-by: Sandeep Tomer <stomer@qti.qualcomm.com>
 +    if(!swl_str_isEmpty(netrole)) {
 +        snprintf(cmd + len, sizeof(cmd) - len, " netrole=%s", netrole);
 +    }
-     bool bRet = wld_wpaCtrl_sendCmdCheckResponse(pEP->wpaCtrlInterface, cmd, "OK");
-     if (!bRet) {
-         SAH_TRACEZ_ERROR(ME, "DPP_CHIRP failed");
-         amxc_var_set(bool, retMap, false);
-         return amxd_status_unknown_error;
-     }
-@@ -3069,6 +3069,140 @@
-    return amxd_status_ok;
- }
- 
-+static bool s_dppCtrlReady(T_EndPoint* pEP) {
-+    return (pEP != NULL) && wld_wpaCtrlInterface_isReady(pEP->wpaCtrlInterface);
++    bool bRet = wld_wpaCtrl_sendCmdCheckResponse(pEP->wpaCtrlInterface, cmd, "OK");
++    if(!bRet) {
++        SAH_TRACEZ_ERROR(ME, "DPP_CHIRP failed");
++        amxc_var_set(bool, retMap, false);
++        return amxd_status_unknown_error;
++    }
++    amxc_var_set(bool, retMap, true);
++    return amxd_status_ok;
 +}
 +
 +amxd_status_t _dpp_bootstrap_gen_info(amxd_object_t* obj,
@@ -218,16 +230,16 @@ Signed-off-by: Sandeep Tomer <stomer@qti.qualcomm.com>
                                  void* const priv) {
 --- a/include/wld/wld.h
 +++ b/include/wld/wld.h
-@@ -1943,6 +1943,9 @@ struct S_ACCESSPOINT {
-     bool DPP_Enable;                                /* DPP enabled? */
-     char DPP_Role[16];
-     char DPP_BootstrapType[16];
+@@ -2067,6 +2067,9 @@ struct S_ACCESSPOINT {
+     int radiusChargeableUserId;
+ 
+     wld_dpp_apConfig_t dppConfig;                   /* DPP configuration */
 +    char* dppPendingConnector;
 +    char* dppPendingCSign;
 +    char* dppPendingNetAccessKey;
-     bool DPP_IsRelay;                             /* true when DPP.Role="Relay" */
  
      uint32_t DCS_Enable;                            /* DCS enable bitmask: bit0=CW, bit1=WLAN, bit2=AWGN, bit4=OBSS */
+     uint32_t DCS_WlanIntrDetectionThreshold;        /* DCS WLAN interference detection threshold (0-6) */
 --- a/src/wld_accesspoint.c
 +++ b/src/wld_accesspoint.c
 @@ -316,6 +316,10 @@ static void s_deinitAP(T_AccessPoint* pAP) {
@@ -386,7 +398,7 @@ Signed-off-by: Sandeep Tomer <stomer@qti.qualcomm.com>
      T_EndPoint* pEP = (T_EndPoint*) userData;
      if(debugIsVapPointer(pAP)) {
          object = pAP->pBus;
-+        if(pAP->DPP_Enable) {
++        if(pAP->dppConfig.enable) {
 +            s_handleDppCredentialEvent(pAP, eventName, msgData);
 +        }
      } else if(debugIsEpPointer(pEP)) {

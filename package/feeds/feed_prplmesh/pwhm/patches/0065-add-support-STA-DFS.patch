@@ -34,7 +34,7 @@ Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
  bool wld_ap_hasStackEnabled(T_AccessPoint* pAP);
  swl_rc_ne wld_ap_applyEnable(T_AccessPoint* pAP, bool combEnable, bool enable);
  
-+amxd_status_t wld_ap_setDisassocLowAck_pwf(amxd_object_t* object,
++amxd_status_t _wld_ap_setDisassocLowAck_pwf(amxd_object_t* object,
 +                                            amxd_param_t* param,
 +                                            amxd_action_t reason,
 +                                            const amxc_var_t* const args,
@@ -80,7 +80,7 @@ Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
  bool wld_endpoint_needDestroyIface(T_EndPoint* pEP);
  
 +/* AMX action write handler for EndPoint.STADfsEnable */
-+amxd_status_t wld_ep_setSTADfsEnable_pwf(amxd_object_t* object,
++amxd_status_t _wld_ep_setSTADfsEnable_pwf(amxd_object_t* object,
 +                                          amxd_param_t* param,
 +                                          amxd_action_t reason,
 +                                          const amxc_var_t* const args,
@@ -88,7 +88,7 @@ Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
 +                                          void* priv);
 +
 +/* AMX action write handler for EndPoint.CSwOpts (STA side) */
-+amxd_status_t wld_ep_setCSwOpts_pwf(amxd_object_t* object,
++amxd_status_t _wld_ep_setCSwOpts_pwf(amxd_object_t* object,
 +                                     amxd_param_t* param,
 +                                     amxd_action_t reason,
 +                                     const amxc_var_t* const args,
@@ -610,7 +610,7 @@ Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
  
 --- a/src/nl80211/wld_hostapd_cfgFile.c
 +++ b/src/nl80211/wld_hostapd_cfgFile.c
-@@ -1773,6 +1773,10 @@ void wld_hostapd_cfgFile_setVapConfig(T_
+@@ -1848,6 +1848,10 @@ void wld_hostapd_cfgFile_setVapConfig(T_
          swl_mapCharFmt_addValInt32(vapConfigMap, "dcs_enable", (int32_t) pAP->DCS_Enable);
      }
  
@@ -618,9 +618,9 @@ Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
 +    if(pAP->pBus && amxd_object_get_bool(pAP->pBus, "DisassocLowAck", NULL)) {
 +        swl_mapCharFmt_addValInt32(vapConfigMap, "disassoc_low_ack", 1);
 +    }
- 
      // rnr standard config
      bool isIEEE80211k = pAP->IEEE80211kEnable && pAP->pRadio->IEEE80211kSupported;
+     bool rnrCfgStd = isIEEE80211k && (wld_ap_getDiscoveryMethod(pAP) == M_AP_DM_RNR);
 @@ -1907,13 +1911,13 @@ void wld_hostapd_cfgFile_createExt(T_Rad
  bool wld_hostapd_cfgFile_update(char* configPath, const char* interface, const char* key, const char* value) {
      SAH_TRACEZ_IN(ME);
@@ -690,7 +690,7 @@ Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
 + *   - Regenerates the config file so the value persists across restarts.
 + *   - Sends "SET disassoc_low_ack <0|1>" to hostapd via wpa_ctrl if running.
 + */
-+amxd_status_t wld_ap_setDisassocLowAck_pwf(amxd_object_t* object,
++amxd_status_t _wld_ap_setDisassocLowAck_pwf(amxd_object_t* object,
 +                                            amxd_param_t* param _UNUSED,
 +                                            amxd_action_t reason _UNUSED,
 +                                            const amxc_var_t* const args,
@@ -723,9 +723,9 @@ Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
                           void* const priv) {
 --- a/src/wld_endpoint.c
 +++ b/src/wld_endpoint.c
-@@ -88,6 +88,7 @@
+@@ -88,5 +88,7 @@
  #include "wld_chanmgt.h"
- #include "wld_wpaCtrl_api.h"
++#include "wld_wpaCtrl_api.h"
  #include "wld_epMld.h"
 +#include "wld_rad_nl80211.h"
  #include "wld_epFh.h"
@@ -837,7 +837,7 @@ Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
 + *      (value = Endpoint.CSwOpts when enable=true, 0 when enable=false)
 + *   3. Sets sta_dfs_en in the kernel driver via NL80211
 + */
-+amxd_status_t wld_ep_setSTADfsEnable_pwf(amxd_object_t* object,
++amxd_status_t _wld_ep_setSTADfsEnable_pwf(amxd_object_t* object,
 +                                          amxd_param_t* param _UNUSED,
 +                                          amxd_action_t reason _UNUSED,
 +                                          const amxc_var_t* const args,
@@ -913,7 +913,7 @@ Signed-off-by: Atchaya R <ratchaya@qti.qualcomm.com>
 + * Finds the highest CSwOpts across all endpoints and applies it to all
 + * running wpa_supplicant instances.
 + */
-+amxd_status_t wld_ep_setCSwOpts_pwf(amxd_object_t* object,
++amxd_status_t _wld_ep_setCSwOpts_pwf(amxd_object_t* object,
 +                                     amxd_param_t* param _UNUSED,
 +                                     amxd_action_t reason _UNUSED,
 +                                     const amxc_var_t* const args,

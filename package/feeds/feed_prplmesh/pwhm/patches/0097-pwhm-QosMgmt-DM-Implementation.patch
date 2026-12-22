@@ -61,14 +61,14 @@ diff --git a/include/wld/wld_nl80211_types.h b/include/wld/wld_nl80211_types.h
 index af13b30..826fc4e 100644
 --- a/include/wld/wld_nl80211_types.h
 +++ b/include/wld/wld_nl80211_types.h
-@@ -200,6 +200,7 @@ typedef struct {
+@@ -201,6 +201,7 @@ typedef struct {
      swl_80211_hecap_macCapInfo_t heMacCapabilities;                         /* HE(High Efficiency) 802.11ax mac capabilities */
      swl_80211_hecap_phyCapInfo_t hePhyCapabilities;                         /* HE(High Efficiency) 802.11ax phy capabilities */
      swl_80211_hecap_MCSCap_t heMcsCaps[SWL_80211_HECAP_MCS_CAP_ARRAY_SIZE]; /* The Supported HE-MCS and NSS Set */
 +    uint8_t ehtMacCapabilities[WLD_WIPHY_IFTYPE_MAX][2];
-     swl_80211_ehtcap_phyCapInfo_t ehtPhyCapabilities;
-     uint8_t uhrMacCapabilities[WLD_WIPHY_IFTYPE_MAX][6];
-     uint8_t uhrPhyCapabilities[WLD_WIPHY_IFTYPE_MAX][5];
+     swl_80211_ehtcap_phyCapInfo_t ehtPhyCapabilities;                       /* EHT(Extremely High Throughput) 802.11be capabilities*/
+     swl_80211_uhrPhyCapInfo_t uhrPhyCapabilities;                           /* UHR(Ultra High Reliability) 802.11bn capabilities */
+     swl_80211_uhrMacCapInfo_t uhrMacCapsByRole[WLD_WIPHY_IFTYPE_MAX];       /* UHR mac capabilities, indexed per interface type */
 @@ -212,7 +213,11 @@ typedef struct {
      bool channelSwitch; // support Channel Switch Announcement
      bool survey;        // support Survey API
@@ -96,10 +96,12 @@ diff --git a/include_priv/Plugin/wifiGen_vap.h b/include_priv/Plugin/wifiGen_vap
 index a74f73d..152d872 100644
 --- a/include_priv/Plugin/wifiGen_vap.h
 +++ b/include_priv/Plugin/wifiGen_vap.h
-@@ -114,4 +114,7 @@ swl_rc_ne wifiGen_vap_getMloStats(T_AccessPoint* pAP, wld_mloStats_t* pStats);
+@@ -114,6 +114,9 @@ swl_rc_ne wifiGen_vap_getMloStats(T_AccessPoint* pAP, wld_mloStats_t* pStats);
  swl_rc_ne wifiGen_vap_addVendorIe(T_AccessPoint* pAP, wld_vendorIe_t* vendorIe);
  swl_rc_ne wifiGen_vap_delVendorIe(T_AccessPoint* pAP, wld_vendorIe_t* vendorIe);
  swl_rc_ne wifiGen_vap_enabVendorIe(T_AccessPoint* pAP, int enable);
+ swl_rc_ne wifiGen_vap_addDppEnrolleeURI(T_AccessPoint* pAP, const char* curve,
+                                         const char* qr);
 +int wifiGen_vap_enableScs(T_AccessPoint* pAP, int enable);
 +int wifiGen_vap_enableMscs(T_AccessPoint* pAP, int enable);
 +swl_rc_ne wifiGen_vap_setQosMgmtDescriptor(T_AccessPoint* pAP, uint32_t qmid, const char* descriptor, swl_macBin_t clientMac);
@@ -371,7 +373,7 @@ index 0718456..cee5bdb 100644
  
  SWL_TABLE(sPowerTable,
 @@ -709,6 +773,35 @@ int wifiGen_rad_supports(T_Radio* pRad, char* buf _UNUSED, int bufsize _UNUSED)
-     pRad->cap.apCap8.coordinatedSrSupport = pUhrBand->uhrSupported[WLD_WIPHY_IFTYPE_AP] && ((uhrApMac[4] & IEEE80211_UHR_MAC_CAP4_CO_SR_SUPP) != 0 || (uhrApPhy[2] & (IEEE80211_UHR_PHY_CAP2_CO_SR_MODE1_SUPP | IEEE80211_UHR_PHY_CAP2_CO_SR_MODE2_SUPP)) != 0);
+     pRad->cap.apCap8.coordinatedSrSupport = apUhrSupported && (uhrApMac->coSrSupport || uhrApPhy->coSrMode1Support || uhrApPhy->coSrMode2Support);
      pRad->cap.apCap8.coordinatedTdmaSupport = (wiphyInfo.mapcHwCapabilities & ATH12K_MAPC_CAP_COTDMA_SUPPORT) != 0;
  
 +    bool ehtScsTrafficDescriptionSupport = false;
@@ -403,7 +405,7 @@ index 0718456..cee5bdb 100644
 +        ((pOperBand->ehtMacCapabilities[WLD_WIPHY_IFTYPE_AP][0] & 0x20) != 0) ||
 +        ehtScsTrafficDescriptionSupport;
 +
-     if(wiphyInfo.suppMlo && (pOperBand->radStdsMask & M_SWL_RADSTD_BE)) {
+     if(wiphyInfo.suppMlo && swl_radStd_hasRadStdOrHigher(pOperBand->radStdsMask, SWL_RADSTD_BE)) {
          wld_mldMgr_t* pMldMgr = pRad->vendor ? pRad->vendor->pMldMgr : NULL;
          wld_mldCapa_t apMldCapa;
 diff --git a/src/Plugin/wifiGen_vap.c b/src/Plugin/wifiGen_vap.c

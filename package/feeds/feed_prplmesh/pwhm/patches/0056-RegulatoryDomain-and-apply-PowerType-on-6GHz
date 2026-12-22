@@ -3,13 +3,31 @@ Date: Thu, 17 Jul 2026
 Subject: [PATCH] fix: persist RegulatoryDomain and apply PowerType live on 6 GHz
 
 Signed-off-by: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
+
+Dropped from this revision (now obsolete against the base pwhm source
+pulled in by the qca/clo/prpl/latest-24.10 merge):
+
+ - src/nl80211/wld_hostapd_cfgFile.c hunk: added a blank line after the
+   he_6ghz_reg_pwr_type assignment. That code path was since rewritten to
+   compute an AFC-aware effective power type (wld_afc_getEffectivePowerType())
+   and call wld_hostapd_cfgFile_setAfcConfig() there; the blank-line context
+   no longer exists and has no functional purpose.
+
+ - src/nl80211/wld_rad_hostapd_api.c hunk: sent a raw "set_6ghz_power_mode"
+   command with pRad->PowerType from wld_rad_hostapd_setMiscParams(). The base
+   source now has its own live-apply path for this
+   (wld_rad_hostapd_setPowerType(), using the AFC effective power type,
+   wired into the FSM as GEN_FSM_MOD_POWERTYPE right before ENABLE_HOSTAPD).
+   Keeping this hunk would reintroduce a second, non-AFC-aware command sent
+   from inside setMiscParams() -- the same pattern (a 6GHz power-mode command
+   issued synchronously from setMiscParams/post-channel-switch paths) that
+   0082/0098 added and 0104 (pwhm-disable-6GHz-power-mode-auto-management)
+   later reverts because it stalls CHAN_SWITCH during CSA.
 ---
- src/nl80211/wld_hostapd_cfgFile.c    |  1 +
  src/nl80211/wld_hostapd_cfgManager.c |  1 +
- src/nl80211/wld_rad_hostapd_api.c   |  5 +++++
  src/Plugin/wifiGen_fsm.c            |  1 +
  src/wld_radio.c                     |  6 ++++--
- 5 files changed, 12 insertions(+), 2 deletions(-)
+ 3 files changed, 5 insertions(+), 2 deletions(-)
 
 --- a/src/wld_radio.c
 +++ b/src/wld_radio.c
@@ -36,16 +54,6 @@ Signed-off-by: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
 
          amxd_trans_set_bool(&trans, "MultiUserMIMOSupported", pR->multiUserMIMOSupported);
          amxd_trans_set_bool(&trans, "ImplicitBeamFormingSupported", pR->implicitBeamFormingSupported);
---- a/src/nl80211/wld_hostapd_cfgFile.c
-+++ b/src/nl80211/wld_hostapd_cfgFile.c
-@@ -570,6 +570,7 @@ static void s_setRadioConfig(T_Radio* pRad, swl_mapChar_t* radConfigMap) {
-              */
-             SAH_TRACEZ_INFO(ME, "%s: Adding 6GHz regulatory power type to %d", pRad->Name, pRad->PowerType);
-             swl_mapCharFmt_addValInt32(radConfigMap, "he_6ghz_reg_pwr_type", pRad->PowerType);
-+
-         }
-     }
-     if(SWL_BIT_IS_SET(pRad->supportedStandards, SWL_RADSTD_BE)) {
 --- a/src/nl80211/wld_hostapd_cfgManager.c
 +++ b/src/nl80211/wld_hostapd_cfgManager.c
 @@ -219,6 +219,7 @@ bool wld_hostapd_createBssConfig(wld_hostapd_bssConfig_t** ppbssConfig, swl_map
@@ -56,20 +64,6 @@ Signed-off-by: Abhi Teja Cholleti <achollet@qti.qualcomm.com>
      };
 
      for(uint32_t i = 0; i < SWL_ARRAY_SIZE(minimalRadioParamsForBssConfig); i++) {
---- a/src/nl80211/wld_rad_hostapd_api.c
-+++ b/src/nl80211/wld_rad_hostapd_api.c
-@@ -384,6 +384,11 @@ wld_secDmn_action_rc_ne wld_rad_hostapd_setMiscParams(T_Radio* pRad) {
-         wld_ap_hostapd_setParamValue(primaryVap, miscRadParams[i], swl_mapChar_get(&radParams, (char*) miscRadParams[i]), "");
-     }
-     swl_mapChar_cleanup(&radParams);
-+    if(wld_rad_is_6ghz(pRad)) {
-+        char pwrCmd[64];
-+        snprintf(pwrCmd, sizeof(pwrCmd), "set_6ghz_power_mode %d", (int) pRad->PowerType);
-+        wld_ap_hostapd_sendCommand(primaryVap, pwrCmd, "PowerType");
-+    }
-
-     swl_mapChar_t vapParams;
-     swl_mapChar_init(&vapParams);
 --- a/src/Plugin/wifiGen_fsm.c
 +++ b/src/Plugin/wifiGen_fsm.c
 @@ -2297,6 +2297,7 @@ static void s_radioChange(wld_rad_changeEvent_t* event) {

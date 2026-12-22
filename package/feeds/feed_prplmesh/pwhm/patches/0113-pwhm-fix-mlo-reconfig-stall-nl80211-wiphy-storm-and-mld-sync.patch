@@ -366,10 +366,10 @@ Signed-off-by: Kartheek E <karte@qti.qualcomm.com>
       * the running BSS by its actual interface and link ID, not its WLD alias.
 --- a/src/nl80211/wld_hostapd_cfgFile.c
 +++ b/src/nl80211/wld_hostapd_cfgFile.c
-@@ -338,7 +338,16 @@
-     swl_chanspec_t tgtChspec = s_getCfgTgtChspec(pRad);
- 
-     bool enableRad11be = wld_rad_is11beUsable(pRad);
+@@ -358,7 +358,16 @@
+      * ref: https://git.w1.fi/cgit/hostap/commit/?id=8dcc2139ff8f9d767e46bc09276b55e33561cc35
+      */
+     bool enableRad11ax = wld_rad_checkEnabledRadStdOrHigher(pRad, SWL_RADSTD_AX);
 -    bool enableRad11bn = enableRad11be && wld_rad_checkEnabledRadStd(pRad, SWL_RADSTD_BN);
 +    wld_mldLink_t* pApMldLink = wld_rad_getUsableApMldLink(pRad);
 +    bool enableRad11bn;
@@ -381,9 +381,9 @@ Signed-off-by: Kartheek E <karte@qti.qualcomm.com>
 +    } else {
 +        enableRad11bn = enableRad11be && wld_rad_checkEnabledRadStd(pRad, SWL_RADSTD_BN);
 +    }
-     /*
-      * hostapd: Enabling HE is mandatory to enable EHT mode
-      * ref: https://git.w1.fi/cgit/hostap/commit/?id=8dcc2139ff8f9d767e46bc09276b55e33561cc35
+     bool enableRad11n = wld_rad_checkEnabledRadStd(pRad, SWL_RADSTD_N);
+     bool enableRad11ac = wld_rad_checkEnabledRadStd(pRad, SWL_RADSTD_AC);
+ 
 --- a/src/nl80211/wld_nl80211_core.c
 +++ b/src/nl80211/wld_nl80211_core.c
 @@ -484,6 +484,7 @@ static swl_rc_ne s_handleReply(wld_nl802
