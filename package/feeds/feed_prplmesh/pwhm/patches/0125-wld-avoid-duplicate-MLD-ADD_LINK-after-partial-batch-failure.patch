@@ -1,0 +1,83 @@
+From: Ram Chandra Jangir <ram.jangir@example.com>
+Date: Fri, 18 Dec 2026 00:00:00 +0000
+Subject: [PATCH] wld: avoid duplicate MLD ADD_LINK after partial batch failure
+
+When multiple VAPs on a radio join their MLDs together, s_doAddLink()
+sends one batched "ADD bss_config=" round via
+wld_rad_hostapd_addConf(). If hostapd's reply for one VAP is
+lost/delayed on the busy global ctrl socket and reported as FAIL,
+s_doAddLink() returns early and skips s_finalizeAddedLink() for the
+siblings, even though they are already live in hostapd and the kernel.
+
+On their own ADD_LINK turns, s_getExistingMloLinkId() returns
+NO_LINK_ID, so "ADD bss_config=" is resent. s_isApBssLive() fails to
+skip it because it requires the per-BSS ctrl socket to be ready, which
+may still be (re)attaching. hostapd then allocates a new mld_link_id,
+nl80211 add-link fails with ENOTUNIQ (own_addr already in use on the
+vif), and the VAP retries ADD_LINK indefinitely.
+
+Fix:
+ - s_isApBssLive(): determine liveness from kernel interface state only,
+   without gating on ctrl-socket readiness.
+ - s_doAddLink(): always use wld_rad_hostapd_addConf(), including for a
+   single pending VAP, so every add goes through the already-live check.
+
+Signed-off-by: Ram Chandra Jangir <ram.jangir@example.com>
+---
+ src/nl80211/wld_rad_hostapd_api.c | 23 ++++++++++-------------
+ src/Plugin/wifiGen_fsm.c          |  7 ++++++-
+ 2 files changed, 16 insertions(+), 14 deletions(-)
+
+--- a/src/nl80211/wld_rad_hostapd_api.c
++++ b/src/nl80211/wld_rad_hostapd_api.c
+@@ -598,23 +598,22 @@
+ /**
+  * @brief check whether an AP's BSS is genuinely loaded/live in hostapd
+  *
+- * wld_wpaCtrlInterface_isReady() alone only reflects ctrl-socket
+- * connectivity: a generic socket-dir rescan (eg wld_wpaCtrlMngr_checkAllIfaces())
+- * can reattach an AP's ctrl socket (eg the MBSSID Tx/anchor profile's, tied to
+- * the radio's always-present main interface) without that AP's own BSS/vdev
+- * ever having been (re)configured with a live channel on this radio. Cross-
+- * check the live kernel interface state so such a BSS is still treated as
+- * missing and gets re-added, instead of being silently skipped as "already
+- * loaded" while its own link never comes back up.
++ * Judge liveness purely from the kernel interface state, not from
++ * wld_wpaCtrlInterface_isReady(): that only reflects the AP's own per-BSS
++ * ctrl socket connectivity, which can still be (re)attaching well after
++ * hostapd has already configured the BSS and the kernel has assigned it a
++ * channel (eg right after a busy global ctrl socket delayed/garbled the
++ * reply to a sibling VAP's "ADD bss_config=" in the same batch). Gating on
++ * it here made an already-live BSS look missing and get resent, which
++ * hostapd/the driver then reject as a duplicate MLO link. The kernel
++ * channel check alone is already sufficient to tell a genuinely
++ * unconfigured BSS apart from a live one.
+  *
+  * @param pAP accesspoint
+  *
+- * @return true when the AP's BSS is ready AND has a live kernel channel
++ * @return true when the AP's BSS has a live kernel channel
+  */
+ static bool s_isApBssLive(T_AccessPoint* pAP) {
+-    if(!wld_wpaCtrlInterface_isReady(pAP->wpaCtrlInterface)) {
+-        return false;
+-    }
+     wld_nl80211_ifaceInfo_t liveIfaceInfo;
+     memset(&liveIfaceInfo, 0, sizeof(liveIfaceInfo));
+     if(!swl_rc_isOk(wld_nl80211_getInterfaceInfo(wld_nl80211_getSharedState(), pAP->index, &liveIfaceInfo)) ||
+--- a/src/Plugin/wifiGen_fsm.c
++++ b/src/Plugin/wifiGen_fsm.c
+@@ -1240,7 +1240,12 @@
+             }
+         }
+         SAH_TRACEZ_INFO(ME, "%s: adding BSS config for AP %s", pRad->Name, pAP->alias);
+-        swl_rc_ne rc = (nPendingAddLinkVaps > 1) ? wld_rad_hostapd_addConf(pRad) : wld_ap_hostapd_addBssConf(pAP);
++        /* Always go through wld_rad_hostapd_addConf(), even when pAP is the
++         * only VAP currently pending on this radio: it skips any VAP whose
++         * BSS is already live (s_isApBssLive()), so a VAP that already
++         * succeeded in an earlier, now-retried batch is never resent and
++         * reassigned a new MLO link id on top of its own already-live link. */
++        swl_rc_ne rc = wld_rad_hostapd_addConf(pRad);
+         if(!swl_rc_isOk(rc) && (rc != SWL_RC_CONTINUE)) {
+             SAH_TRACEZ_ERROR(ME, "%s: BSS add failed; retain only this ADD_LINK action", pAP->alias);
+             pRad->fsmRad.timeout_msec = 1000;
